@@ -112,7 +112,7 @@ def _open_chrome_page(
         launcher = getattr(playwright, resolved_engine)
         try:
             browser = launcher.launch(headless=headless)
-            context = browser.new_context(viewport={"width": 1024, "height": 720})
+            context = browser.new_context(viewport={"width": 800, "height": 600})
         except Exception as exc:
             raise CanvaBrowserError(f"تعذر تشغيل المتصفح ({resolved_engine}): {exc}") from exc
         page = context.new_page()
@@ -124,7 +124,10 @@ def _open_chrome_page(
             if browser_channel is None
             else browser_channel.strip()
         ) or None
-        launch_args = ["--disable-blink-features=AutomationControlled"]
+        launch_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--window-size=800,600",
+        ]
         if sys.platform.startswith("linux"):
             launch_args.extend(
                 [
@@ -153,7 +156,7 @@ def _open_chrome_page(
                 launch_kwargs["channel"] = resolved_channel
             try:
                 browser = playwright.chromium.launch(**launch_kwargs)
-                context = browser.new_context(viewport={"width": 1024, "height": 720})
+                context = browser.new_context(viewport={"width": 800, "height": 600})
             except Exception as exc:
                 raise CanvaBrowserError(f"تعذر تشغيل المتصفح: {exc}") from exc
             page = context.new_page()
@@ -162,6 +165,7 @@ def _open_chrome_page(
             launch_kwargs = {
                 "user_data_dir": str(prof),
                 "headless": headless,
+                "viewport": {"width": 800, "height": 600},
                 "args": launch_args,
             }
             if resolved_channel:
