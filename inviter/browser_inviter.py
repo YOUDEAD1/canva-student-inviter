@@ -119,6 +119,11 @@ def _open_chrome_page(
                     "--disable-gpu",
                     "--disable-extensions",
                     "--disable-background-networking",
+                    "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
+                    "--blink-settings=imagesEnabled=false",
+                    "--disk-cache-size=1",
+                    "--media-cache-size=1",
+                    "--js-flags=--max-old-space-size=160",
                     "--renderer-process-limit=1",
                 ]
             )
@@ -134,7 +139,13 @@ def _open_chrome_page(
                 launch_kwargs["channel"] = resolved_channel
             try:
                 browser = playwright.chromium.launch(**launch_kwargs)
-                context = browser.new_context(viewport={"width": 1024, "height": 720})
+                context = browser.new_context(viewport={"width": 800, "height": 600})
+                context.route(
+                    "**/*",
+                    lambda route: route.abort()
+                    if route.request.resource_type in ("image", "media", "font")
+                    else route.continue_(),
+                )
             except Exception as exc:
                 raise CanvaBrowserError(f"تعذر تشغيل المتصفح: {exc}") from exc
             page = context.new_page()
