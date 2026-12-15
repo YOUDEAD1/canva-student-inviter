@@ -164,8 +164,8 @@ class TestCanvaStudentInviter(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as tmp:
                 os.environ["CANVA_LOGS_DIR"] = tmp
-                with patch("server.send_invites_via_chrome") as mock_send:
-                    mock_send.return_value = [
+                with patch("server._submit_browser_task") as mock_submit:
+                    mock_submit.return_value = [
                         InviteRecord(
                             email="a@school.edu",
                             mode="browser",
@@ -187,7 +187,12 @@ class TestCanvaStudentInviter(unittest.TestCase):
                     body = r_ok.get_json()
                     self.assertTrue(body["ok"])
                     self.assertEqual(body["count"], 1)
-                    mock_send.assert_called_once()
+                    self.assertTrue(body["chrome_closed_after"])
+                    mock_submit.assert_called_once()
+
+                    st = client.get("/api/status", headers={"X-App-Secret": "top_secret_123"})
+                    self.assertEqual(st.status_code, 200)
+                    self.assertTrue(st.get_json()["ok"])
         finally:
             os.environ.pop("CANVA_LOGS_DIR", None)
             if old_secret is None:

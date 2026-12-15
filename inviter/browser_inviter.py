@@ -120,42 +120,23 @@ def _open_chrome_page(
                     "--disable-extensions",
                     "--disable-background-networking",
                     "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
-                    "--disk-cache-size=1",
-                    "--media-cache-size=1",
-                    "--js-flags=--max-old-space-size=192",
-                    "--renderer-process-limit=1",
                 ]
             )
 
-        # On Linux/Docker with injected cookies, use lightweight ephemeral context to stay within 512MB RAM.
-        use_ephemeral = sys.platform.startswith("linux") and bool(cookies_json_text or cookies_file)
-        if use_ephemeral:
-            launch_kwargs: dict = {
-                "headless": headless,
-                "args": launch_args,
-            }
-            if resolved_channel:
-                launch_kwargs["channel"] = resolved_channel
-            try:
-                browser = playwright.chromium.launch(**launch_kwargs)
-                context = browser.new_context(viewport={"width": 1024, "height": 720})
-            except Exception as exc:
-                raise CanvaBrowserError(f"تعذر تشغيل المتصفح: {exc}") from exc
-            page = context.new_page()
-        else:
-            launch_kwargs = {
-                "user_data_dir": str(prof),
-                "headless": headless,
-                "args": launch_args,
-            }
-            if resolved_channel:
-                launch_kwargs["channel"] = resolved_channel
+        # Persistent profile keeps Canva assets & session cached across restarts.
+        launch_kwargs: dict = {
+            "user_data_dir": str(prof),
+            "headless": headless,
+            "args": launch_args,
+        }
+        if resolved_channel:
+            launch_kwargs["channel"] = resolved_channel
 
-            try:
-                context = playwright.chromium.launch_persistent_context(**launch_kwargs)
-            except Exception as exc:
-                raise CanvaBrowserError(f"تعذر تشغيل المتصفح: {exc}") from exc
-            page = context.pages[0] if context.pages else context.new_page()
+        try:
+            context = playwright.chromium.launch_persistent_context(**launch_kwargs)
+        except Exception as exc:
+            raise CanvaBrowserError(f"تعذر تشغيل المتصفح: {exc}") from exc
+        page = context.pages[0] if context.pages else context.new_page()
 
     if cookies_json_text and cookies_json_text.strip():
         context.add_cookies(
@@ -373,6 +354,112 @@ def calibrate_canva_ui(
                 browser.close()
 
 
+def _fill_and_submit_batches(
+    page: Page,
+    batches: list[list[str]],
+    *,
+    selectors: CanvaUiSelectors,
+    logs_dir: Path,
+    delay_seconds: float,
+    dry_run: bool,
+    require_student_role: bool,
+) -> list[InviteRecord]:
+    """Shared modal-fill and submit loop for both CLI and warm server sessions."""
+    results: list[InviteRecord] = []
+    for batch_idx, batch in enumerate(batches, start=1):
+        open_btn = _first_visible(page, selectors.invite_open_buttons, timeout_ms=6000)
+        if open_btn is None:
+            png_p, json_p = _dump_ui_diagnostics(page, logs_dir, prefix="no_invite_btn")
+            raise CanvaBrowserError(
+                f"Could not find 'Invite people' button. Diagnostics saved to {png_p} and {json_p}."
+            )
+        open_btn.click()
+        time.sleep(1.0)
+
+        email_sel = _find_matching_selector(page, selectors.email_inputs, timeout_ms=4000)
+        if email_sel is None:
+            png_p, json_p = _dump_ui_diagnostics(page, logs_dir, prefix="no_email_input")
+            raise CanvaBrowserError(
+                f"Could not find email input inside invite dialog. Diagnostics: {png_p}, {json_p}."
+            )
+
+        all_rows_student = True
+        for row_idx, addr in enumerate(batch):
+            inputs_loc = page.locator(email_sel).locator("visible=true")
+            # Wait briefly for Canva to render the next empty row input after the previous fill.
+            deadline = time.time() + 4.0
+            while inputs_loc.count() <= row_idx and time.time() < deadline:
+                time.sleep(0.15)
+
+            if inputs_loc.count() <= row_idx:
+                png_p, json_p = _dump_ui_diagnostics(page, logs_dir, prefix="missing_email_row")
+                raise CanvaBrowserError(
+                    f"Expected email input row #{row_idx + 1} for {addr}, found {inputs_loc.count()}. "
+                    f"Diagnostics: {png_p}, {json_p}."
+                )
+
+            row_input = inputs_loc.nth(row_idx)
+            row_input.click()
+            row_input.fill(addr)
+            time.sleep(0.25)
+
+            row_role_ok = _ensure_row_student_role(page, row_idx, selectors)
+            if not row_role_ok:
+                all_rows_student = False
+            if require_student_role and not row_role_ok:
+                png_p, json_p = _dump_ui_diagnostics(page, logs_dir, prefix="role_not_found")
+                raise CanvaBrowserError(
+                    f"Could not confirm 'Student / متعلم' role on row #{row_idx + 1} ({addr}). "
+                    f"Aborted before sending. Diagnostics: {png_p}, {json_p}. "
+                    "Pass --skip-role-check if your UI already defaults to Student."
+                )
+
+        if dry_run:
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            preview_png = logs_dir / f"dry_run_batch_{batch_idx}.png"
+            page.screenshot(path=str(preview_png))
+            for addr in batch:
+                results.append(
+                    InviteRecord(
+                        email=addr,
+                        mode="browser",
+                        role="student" if all_rows_student else "default",
+                        status="dry_run",
+                        detail=f"Preview saved to {preview_png}",
+                    )
+                )
+            # Close modal with Escape before next batch if any
+            page.keyboard.press("Escape")
+            time.sleep(0.5)
+            continue
+
+        send_btn = _first_visible(page, selectors.send_buttons, timeout_ms=4000)
+        if send_btn is None:
+            png_p, json_p = _dump_ui_diagnostics(page, logs_dir, prefix="no_send_btn")
+            raise CanvaBrowserError(
+                f"Could not find Send button in invite dialog. Diagnostics: {png_p}, {json_p}."
+            )
+
+        send_btn.click()
+        time.sleep(2.0)
+
+        for addr in batch:
+            results.append(
+                InviteRecord(
+                    email=addr,
+                    mode="browser",
+                    role="student" if all_rows_student else "default",
+                    status="sent",
+                    detail=f"Batch {batch_idx} submitted via Chrome",
+                )
+            )
+
+        if batch_idx < len(batches) and delay_seconds > 0:
+            time.sleep(delay_seconds)
+
+    return results
+
+
 def send_invites_via_chrome(
     emails: list[str],
     *,
@@ -396,7 +483,6 @@ def send_invites_via_chrome(
 
     log_path = Path(logs_dir)
     batches = chunk_list(emails, batch_size)
-    results: list[InviteRecord] = []
 
     with sync_playwright() as p:
         browser, context, page, close_context = _open_chrome_page(
@@ -411,99 +497,15 @@ def send_invites_via_chrome(
 
         try:
             _ensure_logged_in(page, selectors, wait_login=wait_login, logs_dir=log_path)
-
-            for batch_idx, batch in enumerate(batches, start=1):
-                open_btn = _first_visible(page, selectors.invite_open_buttons, timeout_ms=6000)
-                if open_btn is None:
-                    png_p, json_p = _dump_ui_diagnostics(page, log_path, prefix="no_invite_btn")
-                    raise CanvaBrowserError(
-                        f"Could not find 'Invite people' button. Diagnostics saved to {png_p} and {json_p}."
-                    )
-                open_btn.click()
-                time.sleep(1.0)
-
-                email_sel = _find_matching_selector(page, selectors.email_inputs, timeout_ms=4000)
-                if email_sel is None:
-                    png_p, json_p = _dump_ui_diagnostics(page, log_path, prefix="no_email_input")
-                    raise CanvaBrowserError(
-                        f"Could not find email input inside invite dialog. Diagnostics: {png_p}, {json_p}."
-                    )
-
-                all_rows_student = True
-                for row_idx, addr in enumerate(batch):
-                    inputs_loc = page.locator(email_sel).locator("visible=true")
-                    # Wait briefly for Canva to render the next empty row input after the previous fill.
-                    deadline = time.time() + 4.0
-                    while inputs_loc.count() <= row_idx and time.time() < deadline:
-                        time.sleep(0.15)
-
-                    if inputs_loc.count() <= row_idx:
-                        png_p, json_p = _dump_ui_diagnostics(page, log_path, prefix="missing_email_row")
-                        raise CanvaBrowserError(
-                            f"Expected email input row #{row_idx + 1} for {addr}, found {inputs_loc.count()}. "
-                            f"Diagnostics: {png_p}, {json_p}."
-                        )
-
-                    row_input = inputs_loc.nth(row_idx)
-                    row_input.click()
-                    row_input.fill(addr)
-                    time.sleep(0.25)
-
-                    row_role_ok = _ensure_row_student_role(page, row_idx, selectors)
-                    if not row_role_ok:
-                        all_rows_student = False
-                    if require_student_role and not row_role_ok:
-                        png_p, json_p = _dump_ui_diagnostics(page, log_path, prefix="role_not_found")
-                        raise CanvaBrowserError(
-                            f"Could not confirm 'Student / متعلم' role on row #{row_idx + 1} ({addr}). "
-                            f"Aborted before sending. Diagnostics: {png_p}, {json_p}. "
-                            "Pass --skip-role-check if your UI already defaults to Student."
-                        )
-
-                if dry_run:
-                    log_path.mkdir(parents=True, exist_ok=True)
-                    preview_png = log_path / f"dry_run_batch_{batch_idx}.png"
-                    page.screenshot(path=str(preview_png))
-                    for addr in batch:
-                        results.append(
-                            InviteRecord(
-                                email=addr,
-                                mode="browser",
-                                role="student" if all_rows_student else "default",
-                                status="dry_run",
-                                detail=f"Preview saved to {preview_png}",
-                            )
-                        )
-                    # Close modal with Escape before next batch if any
-                    page.keyboard.press("Escape")
-                    time.sleep(0.5)
-                    continue
-
-                send_btn = _first_visible(page, selectors.send_buttons, timeout_ms=4000)
-                if send_btn is None:
-                    png_p, json_p = _dump_ui_diagnostics(page, log_path, prefix="no_send_btn")
-                    raise CanvaBrowserError(
-                        f"Could not find Send button in invite dialog. Diagnostics: {png_p}, {json_p}."
-                    )
-
-                send_btn.click()
-                time.sleep(2.0)
-
-                for addr in batch:
-                    results.append(
-                        InviteRecord(
-                            email=addr,
-                            mode="browser",
-                            role="student" if all_rows_student else "default",
-                            status="sent",
-                            detail=f"Batch {batch_idx} submitted via Chrome",
-                        )
-                    )
-
-                if batch_idx < len(batches) and delay_seconds > 0:
-                    time.sleep(delay_seconds)
-
-            return results
+            return _fill_and_submit_batches(
+                page,
+                batches,
+                selectors=selectors,
+                logs_dir=log_path,
+                delay_seconds=delay_seconds,
+                dry_run=dry_run,
+                require_student_role=require_student_role,
+            )
         finally:
             if close_context:
                 context.close()
@@ -511,3 +513,115 @@ def send_invites_via_chrome(
                     browser.close()
             elif browser is not None:
                 browser.close()
+
+
+class WarmCanvaSession:
+    """Thread-affine warm Chrome session controller (call from one dedicated worker thread)."""
+
+    def __init__(
+        self,
+        *,
+        profile_dir: str | Path = "canva_chrome_profile",
+        cookies_file: Optional[str | Path] = None,
+        cookies_json_text: Optional[str] = None,
+        headless: bool = False,
+        browser_channel: Optional[str] = None,
+        selectors: CanvaUiSelectors = DEFAULT_UI_SELECTORS,
+        logs_dir: str | Path = "logs",
+    ) -> None:
+        self.profile_dir = Path(profile_dir)
+        self.cookies_file = cookies_file
+        self.cookies_json_text = cookies_json_text
+        self.headless = headless
+        self.browser_channel = browser_channel
+        self.selectors = selectors
+        self.logs_dir = Path(logs_dir)
+        self._pw = None
+        self._context: Optional[BrowserContext] = None
+        self._page: Optional[Page] = None
+        self.warmed: bool = False
+
+    @property
+    def is_open(self) -> bool:
+        return self._context is not None and self._page is not None and not self._page.is_closed()
+
+    def close(self) -> None:
+        if self._context is not None:
+            try:
+                self._context.close()
+            except Exception:
+                pass
+            self._context = None
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+        self._page = None
+        self.warmed = False
+
+    def warm_up(
+        self,
+        *,
+        cookies_json_text: Optional[str] = None,
+        cookies_file: Optional[str | Path] = None,
+    ) -> None:
+        """Start Chrome once, load Canva People settings, and keep page idle until an invite arrives."""
+        eff_cookies_text = cookies_json_text if cookies_json_text is not None else self.cookies_json_text
+        eff_cookies_file = cookies_file if cookies_file is not None else self.cookies_file
+
+        if not self.is_open:
+            self._pw = sync_playwright().start()
+            _, self._context, self._page, _ = _open_chrome_page(
+                self._pw,
+                profile_dir=self.profile_dir,
+                cdp_url=None,
+                cookies_file=eff_cookies_file,
+                cookies_json_text=eff_cookies_text,
+                headless=self.headless,
+                browser_channel=self.browser_channel,
+            )
+            _ensure_logged_in(self._page, self.selectors, wait_login=False, logs_dir=self.logs_dir)
+        else:
+            if eff_cookies_text and eff_cookies_text.strip():
+                self._context.add_cookies(
+                    parse_cookies_json_text(eff_cookies_text, source_label="cookies JSON input")
+                )
+            elif eff_cookies_file:
+                self._context.add_cookies(load_cookies_json(eff_cookies_file))
+            if "/settings/people" not in self._page.url.lower():
+                _ensure_logged_in(self._page, self.selectors, wait_login=False, logs_dir=self.logs_dir)
+
+        self.warmed = True
+
+    def send_invites(
+        self,
+        emails: list[str],
+        *,
+        cookies_json_text: Optional[str] = None,
+        batch_size: int = 20,
+        delay_seconds: float = 3.0,
+        dry_run: bool = False,
+        require_student_role: bool = True,
+        close_after: bool = True,
+    ) -> list[InviteRecord]:
+        """Use the warmed Chrome session (or open if closed) to send invites, then optionally shut Chrome down."""
+        if not emails:
+            return []
+
+        try:
+            self.warm_up(cookies_json_text=cookies_json_text)
+            assert self._page is not None
+            return _fill_and_submit_batches(
+                self._page,
+                chunk_list(emails, batch_size),
+                selectors=self.selectors,
+                logs_dir=self.logs_dir,
+                delay_seconds=delay_seconds,
+                dry_run=dry_run,
+                require_student_role=require_student_role,
+            )
+        finally:
+            if close_after:
+                self.close()

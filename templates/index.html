@@ -36,10 +36,12 @@
       font-size: 13px;
     }
     textarea { min-height: 110px; direction: ltr; }
-    .row { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+    .row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
     .row input { width: auto; margin: 0; }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
     button {
-      width: 100%;
+      flex: 1;
+      min-width: 160px;
       padding: 11px;
       border-radius: 8px;
       border: none;
@@ -48,6 +50,11 @@
       font-weight: 700;
       font-size: 14px;
       cursor: pointer;
+    }
+    button.sec {
+      background: #1e293b;
+      color: #e2e8f0;
+      border: 1px solid #334155;
     }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     pre {
@@ -65,7 +72,7 @@
 <body>
   <main class="wrap">
     <h1>إرسال دعوات المتعلمين في كانفا</h1>
-    <p class="sub">يعمل عبر Render Docker + Xvfb باستخدام كوكيز <code>CANVA_COOKIES_JSON</code> أو لصقها هنا.</p>
+    <p class="sub">يفتح كروم ويحمّل كانفا في السكون، وعند إرسال الدعوة ينفّذها ثم يغلق المتصفح.</p>
 
     <form id="inviteForm">
       <label>
@@ -88,7 +95,16 @@
         <label for="dryRun" style="margin:0;">وضع التجربة (dry-run — تعبئة فقط دون إرسال فعلي)</label>
       </div>
 
-      <button id="submitBtn" type="submit">تنفيذ</button>
+      <div class="row">
+        <input id="keepWarm" type="checkbox" />
+        <label for="keepWarm" style="margin:0;">إبقاء كروم مفتوحاً في السكون بعد الإرسال (اتركه غير محدد ليُطفأ بعد الدعوة)</label>
+      </div>
+
+      <div class="btn-row">
+        <button id="submitBtn" type="submit">إرسال الدعوات</button>
+        <button id="warmBtn" type="button" class="sec">تجهيز كروم للسكون (Warm Up)</button>
+        <button id="statusBtn" type="button" class="sec">حالة كروم</button>
+      </div>
     </form>
 
     <pre id="output" hidden></pre>
@@ -97,14 +113,21 @@
   <script>
     const form = document.getElementById("inviteForm");
     const out = document.getElementById("output");
-    const btn = document.getElementById("submitBtn");
+    const submitBtn = document.getElementById("submitBtn");
+    const warmBtn = document.getElementById("warmBtn");
+    const statusBtn = document.getElementById("statusBtn");
+
+    function setBusy(busy, msg) {
+      submitBtn.disabled = busy;
+      warmBtn.disabled = busy;
+      statusBtn.disabled = busy;
+      out.hidden = false;
+      if (msg) out.textContent = msg;
+    }
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      btn.disabled = true;
-      out.hidden = false;
-      out.textContent = "جاري التنفيذ...";
-
+      setBusy(true, "جاري إرسال الدعوة عبر كروم...");
       try {
         const res = await fetch("/api/invite", {
           method: "POST",
@@ -115,15 +138,48 @@
           body: JSON.stringify({
             emails: document.getElementById("emails").value,
             cookies_json: document.getElementById("cookiesJson").value,
-            dry_run: document.getElementById("dryRun").checked
+            dry_run: document.getElementById("dryRun").checked,
+            keep_warm: document.getElementById("keepWarm").checked
           })
         });
-        const data = await res.json();
-        out.textContent = JSON.stringify(data, null, 2);
+        out.textContent = JSON.stringify(await res.json(), null, 2);
       } catch (err) {
         out.textContent = "Request failed: " + err.message;
       } finally {
-        btn.disabled = false;
+        setBusy(false);
+      }
+    });
+
+    warmBtn.addEventListener("click", async () => {
+      setBusy(true, "جاري فتح كروم وتحميل كانفا للسكون...");
+      try {
+        const res = await fetch("/api/warm", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-App-Secret": document.getElementById("secret").value
+          },
+          body: JSON.stringify({ cookies_json: document.getElementById("cookiesJson").value })
+        });
+        out.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (err) {
+        out.textContent = "Request failed: " + err.message;
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    statusBtn.addEventListener("click", async () => {
+      setBusy(true, "جاري فحص الحالة...");
+      try {
+        const res = await fetch("/api/status", {
+          headers: { "X-App-Secret": document.getElementById("secret").value }
+        });
+        out.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (err) {
+        out.textContent = "Request failed: " + err.message;
+      } finally {
+        setBusy(false);
       }
     });
   </script>
