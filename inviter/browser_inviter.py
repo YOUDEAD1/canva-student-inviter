@@ -122,7 +122,7 @@ def _open_chrome_page(
                     "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
                     "--disk-cache-size=1",
                     "--media-cache-size=1",
-                    "--js-flags=--max-old-space-size=160",
+                    "--js-flags=--max-old-space-size=192",
                     "--renderer-process-limit=1",
                 ]
             )
@@ -294,12 +294,22 @@ def _ensure_logged_in(
 
     def _looks_authenticated(wait_ms: int = 15000) -> bool:
         deadline = time.time() + (wait_ms / 1000.0)
+        retried_issue = False
         while True:
             url = page.url.lower()
             if any(tok in url for tok in ("/login", "/signup", "challenges.cloudflare.com")):
                 return False
             if _first_visible(page, selectors.invite_open_buttons, timeout_ms=150) is not None:
                 return True
+            if not retried_issue:
+                try:
+                    txt = (page.inner_text("body") or "").lower()
+                    if "there was an issue on our end" in txt:
+                        retried_issue = True
+                        time.sleep(2.0)
+                        page.reload(wait_until="domcontentloaded", timeout=60000)
+                except Exception:
+                    pass
             if time.time() >= deadline:
                 return False
             time.sleep(0.4)
