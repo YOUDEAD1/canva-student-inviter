@@ -2,7 +2,7 @@
 set -eu
 
 rm -f /tmp/.X99-lock
-Xvfb :99 -screen 0 800x600x16 -nolisten tcp &
+Xvfb :99 -screen 0 1024x768x16 -nolisten tcp &
 export DISPLAY=:99
 
 exec gunicorn server:app \

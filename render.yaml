@@ -10,6 +10,6 @@ services:
       - key: CANVA_COOKIES_JSON
         sync: false
       - key: CANVA_BROWSER_CHANNEL
-        value: ""
+        value: "chrome"
       - key: DISPLAY
         value: ":99"
