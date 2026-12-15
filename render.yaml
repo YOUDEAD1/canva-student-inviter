@@ -9,8 +9,10 @@ services:
         generateValue: true
       - key: CANVA_COOKIES_JSON
         sync: false
+      - key: CANVA_BROWSER_ENGINE
+        value: "webkit"
       - key: CANVA_BROWSER_CHANNEL
-        value: "chrome"
+        value: ""
       - key: CANVA_WARM_ON_BOOT
         value: "0"
       - key: DISPLAY

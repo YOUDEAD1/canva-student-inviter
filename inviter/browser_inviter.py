@@ -85,9 +85,15 @@ def _open_chrome_page(
     cookies_json_text: Optional[str] = None,
     headless: bool = False,
     browser_channel: Optional[str] = None,
+    browser_engine: Optional[str] = None,
 ) -> tuple[object, BrowserContext, Page, bool]:
     browser = None
     close_context = True
+    resolved_engine = (
+        os.getenv("CANVA_BROWSER_ENGINE", "chromium").strip().lower()
+        if browser_engine is None
+        else browser_engine.strip().lower()
+    ) or "chromium"
 
     if cdp_url:
         try:
@@ -102,6 +108,14 @@ def _open_chrome_page(
         context = browser.contexts[0]
         page = context.new_page()
         close_context = False
+    elif resolved_engine in ("webkit", "firefox"):
+        launcher = getattr(playwright, resolved_engine)
+        try:
+            browser = launcher.launch(headless=headless)
+            context = browser.new_context(viewport={"width": 1024, "height": 720})
+        except Exception as exc:
+            raise CanvaBrowserError(f"تعذر تشغيل المتصفح ({resolved_engine}): {exc}") from exc
+        page = context.new_page()
     else:
         prof = Path(profile_dir)
         prof.mkdir(parents=True, exist_ok=True)
@@ -128,20 +142,36 @@ def _open_chrome_page(
                 ]
             )
 
-        # Persistent profile keeps Canva assets & session cached across restarts.
-        launch_kwargs: dict = {
-            "user_data_dir": str(prof),
-            "headless": headless,
-            "args": launch_args,
-        }
-        if resolved_channel:
-            launch_kwargs["channel"] = resolved_channel
+        # On Linux/Docker with injected cookies, use lightweight ephemeral context to stay within 512MB RAM.
+        use_ephemeral = sys.platform.startswith("linux") and bool(cookies_json_text or cookies_file)
+        if use_ephemeral:
+            launch_kwargs: dict = {
+                "headless": headless,
+                "args": launch_args,
+            }
+            if resolved_channel:
+                launch_kwargs["channel"] = resolved_channel
+            try:
+                browser = playwright.chromium.launch(**launch_kwargs)
+                context = browser.new_context(viewport={"width": 1024, "height": 720})
+            except Exception as exc:
+                raise CanvaBrowserError(f"تعذر تشغيل المتصفح: {exc}") from exc
+            page = context.new_page()
+        else:
+            # Persistent profile keeps Canva assets & session cached across restarts.
+            launch_kwargs = {
+                "user_data_dir": str(prof),
+                "headless": headless,
+                "args": launch_args,
+            }
+            if resolved_channel:
+                launch_kwargs["channel"] = resolved_channel
 
-        try:
-            context = playwright.chromium.launch_persistent_context(**launch_kwargs)
-        except Exception as exc:
-            raise CanvaBrowserError(f"تعذر تشغيل المتصفح: {exc}") from exc
-        page = context.pages[0] if context.pages else context.new_page()
+            try:
+                context = playwright.chromium.launch_persistent_context(**launch_kwargs)
+            except Exception as exc:
+                raise CanvaBrowserError(f"تعذر تشغيل المتصفح: {exc}") from exc
+            page = context.pages[0] if context.pages else context.new_page()
 
     if cookies_json_text and cookies_json_text.strip():
         context.add_cookies(
