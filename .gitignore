@@ -1,0 +1,9 @@
+.env
+canva_chrome_profile/
+logs/
+*.csv
+*.jsonl
+*.url
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Canva Student Inviter — Render</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      background: #0b1120;
+      color: #e2e8f0;
+      padding: 24px;
+    }
+    .wrap {
+      max-width: 720px;
+      margin: 0 auto;
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 14px;
+      padding: 24px;
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; color: #f8fafc; }
+    p.sub { margin: 0 0 20px; font-size: 13px; color: #94a3b8; }
+    label { display: block; margin-bottom: 14px; font-size: 13px; color: #cbd5e1; }
+    input, textarea {
+      width: 100%;
+      margin-top: 6px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 13px;
+    }
+    textarea { min-height: 110px; direction: ltr; }
+    .row { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+    .row input { width: auto; margin: 0; }
+    button {
+      width: 100%;
+      padding: 11px;
+      border-radius: 8px;
+      border: none;
+      background: #0ea5e9;
+      color: #082f49;
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    pre {
+      margin-top: 16px;
+      padding: 12px;
+      border-radius: 8px;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      font-size: 12px;
+      overflow-x: auto;
+      direction: ltr;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <h1>إرسال دعوات المتعلمين في كانفا</h1>
+    <p class="sub">يعمل عبر Render Docker + Xvfb باستخدام كوكيز <code>CANVA_COOKIES_JSON</code> أو لصقها هنا.</p>
+
+    <form id="inviteForm">
+      <label>
+        كلمة سر الوصول (RENDER_APP_SECRET)
+        <input id="secret" type="password" required placeholder="أدخل RENDER_APP_SECRET" />
+      </label>
+
+      <label>
+        إيميلات المتعلمين (إيميل في كل سطر أو مفصولة بفاصلة)
+        <textarea id="emails" required placeholder="student1@school.edu&#10;student2@school.edu"></textarea>
+      </label>
+
+      <label>
+        كوكيز كانفا JSON (اختياري إذا كانت محفوظة في متغير البيئة CANVA_COOKIES_JSON)
+        <textarea id="cookiesJson" placeholder='[{"name":"...","value":"...","domain":".canva.com"}]'></textarea>
+      </label>
+
+      <div class="row">
+        <input id="dryRun" type="checkbox" checked />
+        <label for="dryRun" style="margin:0;">وضع التجربة (dry-run — تعبئة فقط دون إرسال فعلي)</label>
+      </div>
+
+      <button id="submitBtn" type="submit">تنفيذ</button>
+    </form>
+
+    <pre id="output" hidden></pre>
+  </main>
+
+  <script>
+    const form = document.getElementById("inviteForm");
+    const out = document.getElementById("output");
+    const btn = document.getElementById("submitBtn");
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      btn.disabled = true;
+      out.hidden = false;
+      out.textContent = "جاري التنفيذ...";
+
+      try {
+        const res = await fetch("/api/invite", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-App-Secret": document.getElementById("secret").value
+          },
+          body: JSON.stringify({
+            emails: document.getElementById("emails").value,
+            cookies_json: document.getElementById("cookiesJson").value,
+            dry_run: document.getElementById("dryRun").checked
+          })
+        });
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (err) {
+        out.textContent = "Request failed: " + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

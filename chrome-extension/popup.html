@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <title>Session Cookie Exporter</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="card">
+    <h1>مستخرج كوكيز الجلسة</h1>
+    <p class="sub">يستخرج الكوكيز محلياً بصيغة JSON متوافقة مع <code>--cookies-file</code>.</p>
+
+    <label class="field">
+      <span>الموقع المستهدف</span>
+      <select id="domainSelect">
+        <option value="canva.com" selected>canva.com (كانفا)</option>
+        <option value="instagram.com">instagram.com (إنستقرام)</option>
+      </select>
+    </label>
+
+    <div class="actions">
+      <button id="downloadBtn" class="btn primary">تنزيل ملف JSON</button>
+      <button id="copyBtn" class="btn secondary">نسخ JSON</button>
+      <button id="copySessionIdBtn" class="btn ghost hidden">نسخ sessionid فقط</button>
+    </div>
+
+    <div id="statusBox" class="status">جاري فحص الكوكيز...</div>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

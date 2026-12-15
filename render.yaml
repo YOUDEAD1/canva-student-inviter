@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: canva-student-inviter
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    envVars:
+      - key: RENDER_APP_SECRET
+        generateValue: true
+      - key: CANVA_COOKIES_JSON
+        sync: false
+      - key: CANVA_BROWSER_CHANNEL
+        value: ""
+      - key: DISPLAY
+        value: ":99"

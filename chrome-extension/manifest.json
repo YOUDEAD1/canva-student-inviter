@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Session Cookie Exporter (Canva & IG)",
+  "version": "1.0.0",
+  "description": "Export session cookies for Canva or Instagram as JSON compatible with Playwright/canva-student-inviter.",
+  "permissions": [
+    "cookies",
+    "downloads"
+  ],
+  "host_permissions": [
+    "https://*.canva.com/*",
+    "https://*.instagram.com/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Export Cookies JSON"
+  }
+}
