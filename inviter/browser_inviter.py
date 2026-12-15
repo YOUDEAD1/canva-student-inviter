@@ -254,24 +254,43 @@ def _dump_ui_diagnostics(page: Page, out_dir: Path, prefix: str = "ui_diagnostic
     return png_path, json_path
 
 
-def _ensure_logged_in(page: Page, selectors: CanvaUiSelectors, wait_login: bool) -> None:
+def _ensure_logged_in(
+    page: Page,
+    selectors: CanvaUiSelectors,
+    wait_login: bool,
+    logs_dir: Optional[Path] = None,
+) -> None:
     """Wait for the user to log in manually if Canva shows login or anti-bot verification."""
-    page.goto(CANVA_PEOPLE_SETTINGS_URL, wait_until="domcontentloaded", timeout=45000)
-    time.sleep(2.5)
+    page.goto(CANVA_PEOPLE_SETTINGS_URL, wait_until="domcontentloaded", timeout=60000)
 
-    def _looks_authenticated() -> bool:
-        url = page.url.lower()
-        if any(tok in url for tok in ("/login", "/signup", "challenges.cloudflare.com")):
-            return False
-        return _first_visible(page, selectors.invite_open_buttons, timeout_ms=2000) is not None
+    def _looks_authenticated(wait_ms: int = 15000) -> bool:
+        deadline = time.time() + (wait_ms / 1000.0)
+        while True:
+            url = page.url.lower()
+            if any(tok in url for tok in ("/login", "/signup", "challenges.cloudflare.com")):
+                return False
+            if _first_visible(page, selectors.invite_open_buttons, timeout_ms=150) is not None:
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.4)
 
-    if _looks_authenticated():
+    if _looks_authenticated(wait_ms=15000):
         return
 
     if not wait_login or not sys.stdin.isatty():
+        title = ""
+        snippet = ""
+        try:
+            title = page.title()
+            snippet = " ".join((page.inner_text("body") or "").split())[:220]
+        except Exception:
+            pass
+        if logs_dir is not None:
+            _dump_ui_diagnostics(page, logs_dir, prefix="login_not_ready")
         raise CanvaBrowserError(
-            f"Canva People page is not ready (current URL: {page.url}). "
-            "Log into Canva in Chrome first, or run interactively without --no-wait-login."
+            f"Canva People page is not ready (url={page.url!r}, title={title!r}, body={snippet!r}). "
+            "Log into Canva in Chrome first, or refresh CANVA_COOKIES_JSON."
         )
 
     print(
@@ -280,7 +299,7 @@ def _ensure_logged_in(page: Page, selectors: CanvaUiSelectors, wait_login: bool)
     )
     input()
     if "/settings/people" not in page.url.lower():
-        page.goto(CANVA_PEOPLE_SETTINGS_URL, wait_until="domcontentloaded", timeout=45000)
+        page.goto(CANVA_PEOPLE_SETTINGS_URL, wait_until="domcontentloaded", timeout=60000)
         time.sleep(2.0)
 
 
@@ -304,7 +323,7 @@ def calibrate_canva_ui(
         )
 
         try:
-            _ensure_logged_in(page, selectors, wait_login=True)
+            _ensure_logged_in(page, selectors, wait_login=True, logs_dir=Path(logs_dir))
             return _dump_ui_diagnostics(page, Path(logs_dir), prefix="ui_calibrate")
         finally:
             if close_context:
@@ -350,7 +369,7 @@ def send_invites_via_chrome(
         )
 
         try:
-            _ensure_logged_in(page, selectors, wait_login=wait_login)
+            _ensure_logged_in(page, selectors, wait_login=wait_login, logs_dir=log_path)
 
             for batch_idx, batch in enumerate(batches, start=1):
                 open_btn = _first_visible(page, selectors.invite_open_buttons, timeout_ms=6000)
