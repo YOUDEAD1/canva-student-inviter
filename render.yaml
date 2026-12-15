@@ -2,7 +2,7 @@ services:
   - type: web
     name: canva-student-inviter
     runtime: docker
-    plan: standard
+    plan: free
     healthCheckPath: /healthz
     envVars:
       - key: RENDER_APP_SECRET
@@ -12,6 +12,6 @@ services:
       - key: CANVA_BROWSER_CHANNEL
         value: "chrome"
       - key: CANVA_WARM_ON_BOOT
-        value: "1"
+        value: "0"
       - key: DISPLAY
         value: ":99"

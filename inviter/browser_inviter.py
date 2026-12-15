@@ -119,7 +119,12 @@ def _open_chrome_page(
                     "--disable-gpu",
                     "--disable-extensions",
                     "--disable-background-networking",
-                    "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints",
+                    "--disable-site-isolation-trials",
+                    "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,IsolateOrigins,site-per-process",
+                    "--disk-cache-size=1",
+                    "--media-cache-size=1",
+                    "--js-flags=--max-old-space-size=160",
+                    "--renderer-process-limit=1",
                 ]
             )
 
