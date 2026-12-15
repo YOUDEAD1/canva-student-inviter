@@ -175,9 +175,9 @@ def _open_chrome_page(
 
 
 def _first_visible(page: Page, selectors: tuple[str, ...], timeout_ms: int = 2500) -> Optional[Locator]:
-    """Return the first locator matching any selector that becomes visible."""
+    """Return the first genuinely visible locator matching any selector."""
     for sel in selectors:
-        loc = page.locator(sel).first
+        loc = page.locator(sel).locator("visible=true").first
         try:
             loc.wait_for(state="visible", timeout=timeout_ms)
             return loc
@@ -187,9 +187,9 @@ def _first_visible(page: Page, selectors: tuple[str, ...], timeout_ms: int = 250
 
 
 def _find_matching_selector(page: Page, selectors: tuple[str, ...], timeout_ms: int = 4000) -> Optional[str]:
-    """Return the first selector string whose first element is visible."""
+    """Return the first selector string that has at least one visible element."""
     for sel in selectors:
-        loc = page.locator(sel).first
+        loc = page.locator(sel).locator("visible=true").first
         try:
             loc.wait_for(state="visible", timeout=timeout_ms)
             return sel
@@ -208,7 +208,7 @@ def _ensure_row_student_role(
     if role_sel is None:
         return False
 
-    dropdowns = page.locator(role_sel)
+    dropdowns = page.locator(role_sel).locator("visible=true")
     count = dropdowns.count()
     if count == 0:
         return False
@@ -311,7 +311,7 @@ def _ensure_logged_in(
                 return False
             time.sleep(0.4)
 
-    if _looks_authenticated(wait_ms=45000 if sys.platform.startswith("linux") else 15000):
+    if _looks_authenticated(wait_ms=60000 if sys.platform.startswith("linux") else 15000):
         return
 
     if not wait_login or not sys.stdin.isatty():
@@ -428,7 +428,7 @@ def send_invites_via_chrome(
 
                 all_rows_student = True
                 for row_idx, addr in enumerate(batch):
-                    inputs_loc = page.locator(email_sel)
+                    inputs_loc = page.locator(email_sel).locator("visible=true")
                     # Wait briefly for Canva to render the next empty row input after the previous fill.
                     deadline = time.time() + 4.0
                     while inputs_loc.count() <= row_idx and time.time() < deadline:
