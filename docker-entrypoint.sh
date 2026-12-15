@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 
-Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
+rm -f /tmp/.X99-lock
+Xvfb :99 -screen 0 1024x768x16 -nolisten tcp &
 export DISPLAY=:99
 
 exec gunicorn server:app \
