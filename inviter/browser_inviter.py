@@ -123,7 +123,7 @@ def _open_chrome_page(
                     "--blink-settings=imagesEnabled=false",
                     "--disk-cache-size=1",
                     "--media-cache-size=1",
-                    "--js-flags=--max-old-space-size=160",
+                    "--js-flags=--max-old-space-size=224",
                     "--renderer-process-limit=1",
                 ]
             )
@@ -311,7 +311,7 @@ def _ensure_logged_in(
                 return False
             time.sleep(0.4)
 
-    if _looks_authenticated(wait_ms=15000):
+    if _looks_authenticated(wait_ms=45000 if sys.platform.startswith("linux") else 15000):
         return
 
     if not wait_login or not sys.stdin.isatty():
