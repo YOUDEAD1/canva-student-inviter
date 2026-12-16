@@ -345,6 +345,99 @@ def calibrate_canva_ui(
                 browser.close()
 
 
+CANVA_INVITE_CREATE_PATH = "/_ajax/invitation/brand/invitations/create"
+
+
+def parse_canva_invite_create_response(body_text: str) -> dict[str, str]:
+    """Parse Canva's brand/invitations/create JSON response into {email_lower: join_url}."""
+    confirmed: dict[str, str] = {}
+    if not body_text or not body_text.strip():
+        return confirmed
+    try:
+        payload = json.loads(body_text)
+    except json.JSONDecodeError:
+        return confirmed
+    items = payload.get("A") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return confirmed
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        email = str(item.get("A") or "").strip().lower()
+        if not email or "@" not in email:
+            continue
+        join_url = str(item.get("M") or "").strip()
+        confirmed[email] = join_url
+    return confirmed
+
+
+def _wait_for_invite_submission(
+    page: Page,
+    batch: list[str],
+    api_events: list[dict[str, object]],
+    *,
+    logs_dir: Path,
+    batch_idx: int,
+    timeout_s: float = 25.0,
+) -> tuple[dict[str, str], str]:
+    """Wait until Canva confirms invite creation via API response or UI toast."""
+    expected = {addr.strip().lower() for addr in batch}
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        for ev in list(api_events):
+            status = int(ev.get("status") or 0)
+            body = str(ev.get("body") or "")
+            if status != 200:
+                png_p, json_p = _dump_ui_diagnostics(page, logs_dir, prefix=f"send_api_error_batch_{batch_idx}")
+                snippet = " ".join(body.split())[:220]
+                raise CanvaBrowserError(
+                    f"Canva rejected invite batch {batch_idx} (HTTP {status}): {snippet}. "
+                    f"Diagnostics: {png_p}, {json_p}."
+                )
+            parsed = parse_canva_invite_create_response(body)
+            if parsed:
+                missing = sorted(expected - set(parsed.keys()))
+                if not missing:
+                    # Let the UI dialog finish closing cleanly before returning or closing Chrome.
+                    ui_deadline = time.time() + 3.0
+                    while time.time() < ui_deadline:
+                        if page.locator("div[role='dialog']").count() == 0:
+                            break
+                        time.sleep(0.2)
+                    return parsed, f"Confirmed via Canva API (HTTP {status})"
+                png_p, json_p = _dump_ui_diagnostics(page, logs_dir, prefix=f"send_partial_batch_{batch_idx}")
+                raise CanvaBrowserError(
+                    f"Canva API returned HTTP 200 but did not confirm email(s): {', '.join(missing)}. "
+                    f"Diagnostics: {png_p}, {json_p}."
+                )
+
+        try:
+            alerts = page.evaluate(
+                """() => Array.from(document.querySelectorAll('[role=alert], [role=status], [aria-live]'))
+                    .map(e => (e.innerText || '').trim().toLowerCase())
+                    .filter(Boolean)"""
+            )
+            joined = " | ".join(alerts) if isinstance(alerts, list) else ""
+        except Exception:
+            joined = ""
+
+        if joined and page.locator("div[role='dialog']").count() == 0:
+            if all(f"invitation sent to {e}" in joined for e in expected):
+                time.sleep(0.8)
+                return {}, "Confirmed via Canva UI toast"
+            if "invitations sent" in joined:
+                time.sleep(0.8)
+                return {}, "Confirmed via Canva UI toast"
+
+        time.sleep(0.25)
+
+    png_p, json_p = _dump_ui_diagnostics(page, logs_dir, prefix=f"send_unconfirmed_batch_{batch_idx}")
+    raise CanvaBrowserError(
+        f"Timed out after {int(timeout_s)}s waiting for Canva to confirm invite batch {batch_idx} "
+        f"({', '.join(batch)}). Diagnostics: {png_p}, {json_p}."
+    )
+
+
 def _fill_and_submit_batches(
     page: Page,
     batches: list[list[str]],
@@ -431,8 +524,40 @@ def _fill_and_submit_batches(
                 f"Could not find Send button in invite dialog. Diagnostics: {png_p}, {json_p}."
             )
 
-        send_btn.click()
-        time.sleep(2.0)
+        api_events: list[dict[str, object]] = []
+
+        def _on_invite_response(resp) -> None:
+            try:
+                req = resp.request
+                if req.method != "POST":
+                    return
+                if CANVA_INVITE_CREATE_PATH not in resp.url:
+                    return
+                body_text = ""
+                try:
+                    body_text = resp.text()
+                except Exception:
+                    pass
+                api_events.append({"status": resp.status, "body": body_text})
+            except Exception:
+                pass
+
+        page.on("response", _on_invite_response)
+        try:
+            send_btn.click()
+            confirmed_links, confirm_detail = _wait_for_invite_submission(
+                page,
+                batch,
+                api_events,
+                logs_dir=logs_dir,
+                batch_idx=batch_idx,
+                timeout_s=25.0,
+            )
+        finally:
+            try:
+                page.remove_listener("response", _on_invite_response)
+            except Exception:
+                pass
 
         for addr in batch:
             results.append(
@@ -441,7 +566,8 @@ def _fill_and_submit_batches(
                     mode="browser",
                     role="student" if all_rows_student else "default",
                     status="sent",
-                    detail=f"Batch {batch_idx} submitted via Chrome",
+                    detail=f"Batch {batch_idx} — {confirm_detail}",
+                    invitation_url=confirmed_links.get(addr.strip().lower(), ""),
                 )
             )
 

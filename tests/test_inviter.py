@@ -13,7 +13,11 @@ import server
 import worker
 from inviter.admin_api_inviter import CanvaAdminApiError, send_invites_via_admin_api
 from inviter.audit_log import InviteRecord, append_audit_logs
-from inviter.browser_inviter import load_cookies_json, parse_cookies_json_text
+from inviter.browser_inviter import (
+    load_cookies_json,
+    parse_canva_invite_create_response,
+    parse_cookies_json_text,
+)
 from inviter.cookies_utils import CookieFormatError
 from inviter.job_queue import JobQueueStore
 from inviter.validators import chunk_list, collect_emails, validate_email
@@ -117,6 +121,24 @@ class TestCanvaStudentInviter(unittest.TestCase):
 
             with self.assertRaises(CookieFormatError):
                 parse_cookies_json_text("{bad json")
+
+    def test_parse_canva_invite_create_response(self) -> None:
+        raw = json.dumps(
+            {
+                "A?": "A",
+                "A": [
+                    {
+                        "A": "Student.One@Gmail.com",
+                        "B": "B",
+                        "M": "https://www.canva.com/brand/join?token=abc123",
+                    }
+                ],
+            }
+        )
+        parsed = parse_canva_invite_create_response(raw)
+        self.assertEqual(parsed, {"student.one@gmail.com": "https://www.canva.com/brand/join?token=abc123"})
+        self.assertEqual(parse_canva_invite_create_response("not json"), {})
+        self.assertEqual(parse_canva_invite_create_response('{"A": []}'), {})
 
     def test_render_queue_and_worker_flow(self) -> None:
         client = server.app.test_client()
