@@ -275,12 +275,19 @@ class SupportWorker:
             return
 
         learned_style = self._storage.get_learned_style()
+        complaint_time_iso = ""
+        for msg in reversed(history):
+            if msg.role == "user":
+                complaint_time_iso = msg.created_at
+            else:
+                break
         try:
             ai_reply = await self._ai.generate_reply(
                 customer.full_name,
                 history,
                 learned_style=learned_style,
                 customer_user_id=user_id,
+                complaint_time_iso=complaint_time_iso,
             )
         except AIClientError as exc:
             logger.error("AI generation failed for user %s: %s", user_id, exc)

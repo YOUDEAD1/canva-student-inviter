@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import re
+import socket
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 from bson import ObjectId
@@ -17,6 +22,9 @@ class OrderRecord:
     product_name: str
     purchased_at: str
     has_warranty: Optional[bool]
+    warranty_minutes: Optional[int]
+    warranty_expires_at: str
+    warranty_expired_at_complaint: Optional[bool]
     warranty_details: str
     status: str
 
@@ -39,11 +47,7 @@ class StoreLookupResult:
                 ),
             }
         if self.error:
-            return {
-                "configured": True,
-                "found": False,
-                "error": self.error,
-            }
+            return {"configured": True, "found": False, "error": self.error}
         if not self.found:
             return {
                 "configured": True,
@@ -60,6 +64,9 @@ class StoreLookupResult:
                     "product_name": o.product_name,
                     "purchased_at": o.purchased_at,
                     "has_warranty": o.has_warranty,
+                    "warranty_minutes": o.warranty_minutes,
+                    "warranty_expires_at": o.warranty_expires_at,
+                    "warranty_expired_at_complaint": o.warranty_expired_at_complaint,
                     "warranty_details": o.warranty_details,
                     "status": o.status,
                 }
@@ -68,23 +75,90 @@ class StoreLookupResult:
         }
 
 
-def _infer_warranty(desc: str) -> tuple[Optional[bool], str]:
-    cleaned = desc.strip()
-    if not cleaned:
-        return None, "غير محدد في وصف المنتج"
-    lowered = cleaned.lower()
-    if "بدون ضمان" in cleaned or "no warranty" in lowered or "without warranty" in lowered:
-        return False, cleaned[:300]
-    if "ضمان" in cleaned or "warranty" in lowered or "guarantee" in lowered:
-        return True, cleaned[:300]
-    return None, cleaned[:300]
+class _TextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip = False
+        self.title = ""
+        self._in_title = False
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript"}:
+            self._skip = True
+        elif t == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript"}:
+            self._skip = False
+        elif t == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._skip:
+            return
+        cleaned = " ".join(data.split())
+        if not cleaned:
+            return
+        if self._in_title and not self.title:
+            self.title = cleaned[:160]
+        else:
+            self.parts.append(cleaned)
+
+
+def parse_warranty_info(desc: str, product_name: str = "") -> tuple[Optional[bool], Optional[int], str]:
+    """Infer (has_warranty, duration_minutes, details) from product description and name."""
+    combined = f"{product_name}\n{desc}".strip()
+    if not combined:
+        return None, None, "غير محدد في وصف المنتج"
+
+    lowered = combined.lower()
+    if "بدون ضمان" in combined or "no warranty" in lowered or "without warranty" in lowered or "-nw" in lowered:
+        # Check if there is a short login support window like "10 دقائق"
+        m_min = re.search(r"(\d+)\s*(?:دقيقة|دقائق|min|mins|minute|minutes)", lowered)
+        mins = int(m_min.group(1)) if m_min else 0
+        return False, mins, desc.strip()[:350] or product_name
+
+    # Look for explicit warranty duration
+    patterns = [
+        (r"(\d+)\s*(?:دقيقة|دقائق|min|mins|minute|minutes)", 1),
+        (r"(\d+)\s*(?:ساعة|ساعات|hr|hrs|hour|hours|h\b)", 60),
+        (r"(\d+)\s*(?:يوم|أيام|ايام|day|days|d\b|dw\b)", 60 * 24),
+        (r"(\d+)\s*(?:شهر|شهور|أشهر|month|months|m\b)", 60 * 24 * 30),
+        (r"(\d+)\s*(?:سنة|سنوات|عام|year|years|y\b)", 60 * 24 * 365),
+    ]
+    has_kw = ("ضمان" in combined) or ("warranty" in lowered) or ("guarantee" in lowered) or ("dw" in lowered) or ("-fw" in lowered)
+    for pat, mult in patterns:
+        m = re.search(pat, lowered)
+        if m and has_kw:
+            return True, int(m.group(1)) * mult, desc.strip()[:350] or product_name
+
+    if has_kw:
+        return True, None, desc.strip()[:350] or product_name
+    return None, None, desc.strip()[:350] or product_name
+
+
+def _parse_iso_dt(raw: Any) -> Optional[datetime]:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
 
 
 def _format_ts(value: Any, fallback_oid: Any = None) -> str:
     if isinstance(value, datetime):
-        return value.isoformat()
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
     if isinstance(value, (int, float)) and value > 0:
-        return datetime.fromtimestamp(value).isoformat()
+        return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
     if isinstance(value, str) and value.strip():
         return value.strip()
     if isinstance(fallback_oid, ObjectId):
@@ -92,8 +166,25 @@ def _format_ts(value: Any, fallback_oid: Any = None) -> str:
     return "غير متوفر"
 
 
+def _is_safe_public_url(url: str) -> tuple[bool, str]:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False, "رابط غير صالح (يُسمح فقط بـ http/https)"
+    host = (parsed.hostname or "").lower()
+    if not host or host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+        return False, "ممنوع فحص عناوين داخلية"
+    try:
+        ip = socket.gethostbyname(host)
+        ip_obj = ipaddress.ip_address(ip)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
+            return False, "عنوان الشبكة خاص أو غير مسموح"
+    except Exception:
+        return False, "تعذر حل اسم النطاق (DNS)"
+    return True, host
+
+
 class StoreAdapter:
-    """Adapter for querying external store orders, purchase dates, and warranty status."""
+    """Adapter for querying external store orders, products, TXIDs, and safely inspecting URLs."""
 
     def __init__(
         self,
@@ -131,7 +222,9 @@ class StoreAdapter:
             self._mongo_client.close()
             self._mongo_client = None
 
-    async def lookup_orders(self, query: str) -> StoreLookupResult:
+    async def lookup_orders(
+        self, query: str, complaint_time_iso: str = ""
+    ) -> StoreLookupResult:
         cleaned = query.strip()
         if not cleaned:
             return StoreLookupResult(
@@ -145,7 +238,9 @@ class StoreAdapter:
             return StoreLookupResult(configured=False, found=False, orders=[])
 
         if self._mode == "mongodb":
-            return await asyncio.to_thread(self._lookup_mongodb_sync, cleaned)
+            return await asyncio.to_thread(
+                self._lookup_mongodb_sync, cleaned, complaint_time_iso
+            )
 
         if self._mode == "http_api":
             return await self._lookup_http_api(cleaned)
@@ -156,6 +251,210 @@ class StoreAdapter:
             orders=[],
             error=f"Unsupported STORE_DB_MODE: {self._mode}",
         )
+
+    def _build_order_record(
+        self,
+        order_id: str,
+        customer_id: str,
+        product_name: str,
+        purchased_at: str,
+        desc: str,
+        status: str,
+        complaint_dt: Optional[datetime],
+    ) -> OrderRecord:
+        has_w, w_mins, w_details = parse_warranty_info(desc, product_name)
+        expires_str = "غير محدد"
+        expired_at_complaint: Optional[bool] = None
+
+        purchased_dt = _parse_iso_dt(purchased_at)
+        if has_w is False and (w_mins is None or w_mins == 0):
+            expires_str = "بدون ضمان"
+            expired_at_complaint = True
+        elif purchased_dt is not None and w_mins is not None and w_mins > 0:
+            exp_dt = purchased_dt + timedelta(minutes=w_mins)
+            expires_str = exp_dt.isoformat()
+            if complaint_dt is not None:
+                expired_at_complaint = complaint_dt > exp_dt
+
+        return OrderRecord(
+            order_id=order_id,
+            customer_id=customer_id,
+            product_name=product_name,
+            purchased_at=purchased_at,
+            has_warranty=has_w,
+            warranty_minutes=w_mins,
+            warranty_expires_at=expires_str,
+            warranty_expired_at_complaint=expired_at_complaint,
+            warranty_details=w_details,
+            status=status,
+        )
+
+    def _lookup_mongodb_sync(
+        self, query: str, complaint_time_iso: str = ""
+    ) -> StoreLookupResult:
+        try:
+            db = self._get_mongo_db()
+            complaint_dt = _parse_iso_dt(complaint_time_iso)
+            user_id: Optional[int] = None
+
+            if query.lstrip("-").isdigit():
+                user_id = int(query)
+            elif query.startswith("@") or not query.upper().startswith("ORD"):
+                uname = query.lstrip("@")
+                user_doc = db["users"].find_one(
+                    {"username": {"$regex": f"^{re.escape(uname)}$", "$options": "i"}},
+                    {"user_id": 1},
+                )
+                if user_doc and user_doc.get("user_id") is not None:
+                    user_id = int(user_doc["user_id"])
+
+            or_filters: list[dict[str, Any]] = [{"order_id": query}]
+            if ObjectId.is_valid(query):
+                or_filters.append({"_id": ObjectId(query)})
+            if user_id is not None:
+                or_filters.append({"user_id": user_id})
+
+            records: list[OrderRecord] = []
+            product_cache: dict[str, dict[str, Any]] = {}
+
+            def get_product(pid: Any) -> dict[str, Any]:
+                key = str(pid or "")
+                if not key:
+                    return {}
+                if key not in product_cache:
+                    p = db["products"].find_one(
+                        {"id": pid},
+                        {"name_ar": 1, "name_en": 1, "desc_ar": 1, "desc_en": 1},
+                    )
+                    product_cache[key] = p or {}
+                return product_cache[key]
+
+            for doc in db["shop_orders"].find({"$or": or_filters}).sort("_id", -1).limit(5):
+                prod = get_product(doc.get("product_id"))
+                pname = str(
+                    doc.get("product_name")
+                    or prod.get("name_ar")
+                    or prod.get("name_en")
+                    or doc.get("product_id")
+                    or ""
+                )
+                desc = str(prod.get("desc_ar") or prod.get("desc_en") or "")
+                records.append(
+                    self._build_order_record(
+                        order_id=str(doc.get("order_id") or doc.get("_id")),
+                        customer_id=str(doc.get("user_id") or ""),
+                        product_name=pname,
+                        purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
+                        desc=desc,
+                        status=str(doc.get("status") or doc.get("delivery_status") or "unknown"),
+                        complaint_dt=complaint_dt,
+                    )
+                )
+
+            if len(records) < 5:
+                for doc in db["orders"].find({"$or": or_filters}).sort("_id", -1).limit(5 - len(records)):
+                    prod = get_product(doc.get("product_id"))
+                    pname = str(
+                        prod.get("name_ar")
+                        or prod.get("name_en")
+                        or doc.get("product_id")
+                        or ""
+                    )
+                    desc = str(prod.get("desc_ar") or prod.get("desc_en") or "")
+                    records.append(
+                        self._build_order_record(
+                            order_id=str(doc.get("order_id") or doc.get("_id")),
+                            customer_id=str(doc.get("user_id") or ""),
+                            product_name=pname,
+                            purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
+                            desc=desc,
+                            status="delivered" if doc.get("code_delivered") else "recorded",
+                            complaint_dt=complaint_dt,
+                        )
+                    )
+
+            return StoreLookupResult(
+                configured=True,
+                found=len(records) > 0,
+                orders=records,
+            )
+        except Exception as exc:
+            return StoreLookupResult(
+                configured=True,
+                found=False,
+                orders=[],
+                error=f"MongoDB lookup failed: {exc}",
+            )
+
+    async def search_products(self, query: str) -> dict[str, Any]:
+        if self._mode != "mongodb":
+            return {"configured": False, "products": []}
+        return await asyncio.to_thread(self._search_products_sync, query.strip())
+
+    def _search_products_sync(self, query: str) -> dict[str, Any]:
+        try:
+            db = self._get_mongo_db()
+            filt: dict[str, Any] = {}
+            if query:
+                rx = {"$regex": re.escape(query), "$options": "i"}
+                filt = {"$or": [{"name_ar": rx}, {"name_en": rx}, {"desc_ar": rx}, {"desc_en": rx}]}
+            items = []
+            for p in db["products"].find(
+                filt, {"id": 1, "name_ar": 1, "name_en": 1, "price": 1, "desc_ar": 1, "desc_en": 1}
+            ).limit(8):
+                items.append(
+                    {
+                        "id": str(p.get("id", "")),
+                        "name_ar": str(p.get("name_ar") or ""),
+                        "name_en": str(p.get("name_en") or ""),
+                        "price_usd": p.get("price"),
+                        "desc_ar": str(p.get("desc_ar") or "")[:400],
+                        "desc_en": str(p.get("desc_en") or "")[:400],
+                    }
+                )
+            return {"configured": True, "count": len(items), "products": items}
+        except Exception as exc:
+            return {"configured": True, "error": str(exc), "products": []}
+
+    async def inspect_url(self, url: str) -> dict[str, Any]:
+        ok, host_or_err = _is_safe_public_url(url)
+        if not ok:
+            return {"safe_to_fetch": False, "reason": host_or_err}
+
+        host = host_or_err
+        official_store_hosts = {"larastock.store", "www.larastock.store"}
+        suspicious_impersonation = (
+            "lara" in host and host not in official_store_hosts and not host.endswith(".larastock.store")
+        )
+        try:
+            resp = await self._http.get(url, follow_redirects=True)
+            final_url = str(resp.url)
+            content_type = resp.headers.get("content-type", "")
+            raw_text = resp.text[:32_000]
+            if "html" in content_type.lower():
+                parser = _TextExtractor()
+                parser.feed(raw_text)
+                title = parser.title
+                summary = " ".join(parser.parts)[:1500]
+            else:
+                title = ""
+                summary = raw_text[:1500]
+            return {
+                "safe_to_fetch": True,
+                "status_code": resp.status_code,
+                "final_url": final_url,
+                "host": host,
+                "possible_fake_store_link": suspicious_impersonation,
+                "title": title,
+                "content_preview": summary,
+            }
+        except Exception as exc:
+            return {
+                "safe_to_fetch": True,
+                "host": host,
+                "possible_fake_store_link": suspicious_impersonation,
+                "error": f"تعذر فتح الرابط: {exc}",
+            }
 
     async def lookup_transaction(
         self, tx_query: str, claiming_user_id: Optional[int] = None
@@ -291,100 +590,6 @@ class StoreAdapter:
                 "error": f"TXID lookup failed: {exc}",
             }
 
-    def _lookup_mongodb_sync(self, query: str) -> StoreLookupResult:
-        try:
-            db = self._get_mongo_db()
-            user_id: Optional[int] = None
-
-            if query.lstrip("-").isdigit():
-                user_id = int(query)
-            elif query.startswith("@") or not query.upper().startswith("ORD"):
-                uname = query.lstrip("@")
-                user_doc = db["users"].find_one(
-                    {"username": {"$regex": f"^{uname}$", "$options": "i"}},
-                    {"user_id": 1},
-                )
-                if user_doc and user_doc.get("user_id") is not None:
-                    user_id = int(user_doc["user_id"])
-
-            or_filters: list[dict[str, Any]] = [{"order_id": query}]
-            if ObjectId.is_valid(query):
-                or_filters.append({"_id": ObjectId(query)})
-            if user_id is not None:
-                or_filters.append({"user_id": user_id})
-
-            records: list[OrderRecord] = []
-            product_cache: dict[str, dict[str, Any]] = {}
-
-            def get_product(pid: Any) -> dict[str, Any]:
-                key = str(pid or "")
-                if not key:
-                    return {}
-                if key not in product_cache:
-                    p = db["products"].find_one(
-                        {"id": pid},
-                        {"name_ar": 1, "name_en": 1, "desc_ar": 1, "desc_en": 1},
-                    )
-                    product_cache[key] = p or {}
-                return product_cache[key]
-
-            for doc in db["shop_orders"].find({"$or": or_filters}).sort("_id", -1).limit(5):
-                prod = get_product(doc.get("product_id"))
-                desc = str(prod.get("desc_ar") or prod.get("desc_en") or "")
-                has_w, w_details = _infer_warranty(desc)
-                records.append(
-                    OrderRecord(
-                        order_id=str(doc.get("order_id") or doc.get("_id")),
-                        customer_id=str(doc.get("user_id") or ""),
-                        product_name=str(
-                            doc.get("product_name")
-                            or prod.get("name_ar")
-                            or prod.get("name_en")
-                            or doc.get("product_id")
-                            or ""
-                        ),
-                        purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
-                        has_warranty=has_w,
-                        warranty_details=w_details,
-                        status=str(doc.get("status") or doc.get("delivery_status") or "unknown"),
-                    )
-                )
-
-            if len(records) < 5:
-                for doc in db["orders"].find({"$or": or_filters}).sort("_id", -1).limit(5 - len(records)):
-                    prod = get_product(doc.get("product_id"))
-                    desc = str(prod.get("desc_ar") or prod.get("desc_en") or "")
-                    has_w, w_details = _infer_warranty(desc)
-                    records.append(
-                        OrderRecord(
-                            order_id=str(doc.get("order_id") or doc.get("_id")),
-                            customer_id=str(doc.get("user_id") or ""),
-                            product_name=str(
-                                prod.get("name_ar")
-                                or prod.get("name_en")
-                                or doc.get("product_id")
-                                or ""
-                            ),
-                            purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
-                            has_warranty=has_w,
-                            warranty_details=w_details,
-                            status="delivered" if doc.get("code_delivered") else "recorded",
-                        )
-                    )
-
-            return StoreLookupResult(
-                configured=True,
-                found=len(records) > 0,
-                orders=records,
-            )
-        except Exception as exc:
-            return StoreLookupResult(
-                configured=True,
-                found=False,
-                orders=[],
-                error=f"MongoDB lookup failed: {exc}",
-            )
-
     async def _lookup_http_api(self, query: str) -> StoreLookupResult:
         if not self._api_url:
             return StoreLookupResult(
@@ -412,6 +617,9 @@ class StoreAdapter:
                     product_name=str(item.get("product_name", "")),
                     purchased_at=str(item.get("purchased_at", "")),
                     has_warranty=item.get("has_warranty"),
+                    warranty_minutes=item.get("warranty_minutes"),
+                    warranty_expires_at=str(item.get("warranty_expires_at", "")),
+                    warranty_expired_at_complaint=item.get("warranty_expired_at_complaint"),
                     warranty_details=str(item.get("warranty_details", "")),
                     status=str(item.get("status", "")),
                 )

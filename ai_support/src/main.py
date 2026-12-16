@@ -52,7 +52,12 @@ async def _start_health_server() -> asyncio.AbstractServer:
 
 async def _run() -> None:
     config = load_config()
-    storage = SupportStorage(config.db_path, config.session_encryption_key)
+    storage = SupportStorage(
+        config.db_path,
+        config.session_encryption_key,
+        mongo_uri=config.mongo_uri,
+        mongo_db_name=config.mongo_db_name,
+    )
     store_adapter = StoreAdapter(
         mode=config.store_db_mode,
         api_url=config.store_api_url,

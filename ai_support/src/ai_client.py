@@ -160,11 +160,12 @@ class AIClient:
             "قواعد صارمة:\n"
             "1. خاطب العميل بأسلوب لبق ومريح ومرتب، واشرح له الخطوات بوضوح وبنقاط منظمة عند الحاجة.\n"
             "2. اعتمد فقط على معلومات المتجر وملفاته المرفقة ونتائج أداة `lookup_order`، ولا تخترع أسعاراً أو تواريخ شراء أو حالة ضمان غير مؤكدة.\n"
-            "3. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو هل المنتج بضمان أم بدون ضمان، استخدم أداة `lookup_order` أولاً.\n"
+            "3. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو طلب تعويضاً، أو سأل هل المنتج بضمان أم بدون ضمان، استخدم أداة `lookup_order` أولاً. قارن وقت أول رسالة شكوى أرسلها العميل (`complaint_time_iso`) مع وقت انتهاء الضمان (`warranty_expires_at` / `warranty_expired_at_complaint`)؛ إذا انتهى الضمان (أو كان المنتج بدون ضمان) أخبره بلطف مع ذكر وقت الشراء ومدة الضمان.\n"
             "4. إذا أرسل العميل TXID / هاش معاملة أو واجه مشكلة إيداع، استخدم أداة `lookup_transaction` لجلب كل تفاصيل الـ TXID وتاريخه وصاحبه؛ إذا ظهر `impersonation_alert: true` (صاحب المعاملة حساب مختلف)، لا تؤكد له الشحن وأضف `[ESCALATE]` ليراجع الأدمن الاشتباه بالانتحال.\n"
             "5. إذا كانت مشكلة العميل في تحويل **Binance ID / Binance Pay**، أخبره بوضوح أن يضع الـ **Order ID** في عملية الدفع، وإذا انتهت مهلة عملية الدفع يعيد إنشاء عملية دفع جديدة ويضع فيها الـ **Order ID** ليتم شحن رصيده.\n"
-            "6. إذا طلب العميل شرح ميزة أو طريقة إيداع أو طريقة تسجيل دخول، اشرح له كل الخطوات بالتفصيل وبأسلوب واضح من ملفات المتجر المرفقة.\n"
-            "7. إذا كانت قاعدة البيانات غير مربوطة أو السؤال خارج المعلومات المتاحة أو طلب العميل موظفاً بشرياً أو كانت هناك مشكلة دفع/استرجاع معقدة، "
+            "6. إذا سأل العميل عن أي منتج أو لم يفهم وصف المنتج أو أراد معرفة الأسعار والتحديثات الجديدة في المتجر، استخدم أداة `search_products` لقراءة المنتجات والأوصاف الحية من قاعدة البيانات وشرحها له بوضوح.\n"
+            "7. إذا أرسل العميل أي رابط، استخدم أداة `inspect_url` لفحصه: إذا ظهر أنه رابط مزيف/منتحل للمتجر (`possible_fake_store_link: true`) حذّره فوراً، وإذا كان رابطاً حقيقياً اقرأ محتواه واشرحه له بالتفصيل.\n"
+            "8. إذا كانت قاعدة البيانات غير مربوطة أو السؤال خارج المعلومات المتاحة أو طلب العميل موظفاً بشرياً أو كانت هناك مشكلة دفع/استرجاع معقدة، "
             f"أبلغ العميل بأنك ستحوّل الطلب للدعم البشري وأضف في نهاية ردك الرمز {ESCALATE_TAG}.\n"
             f"{style_block}\n"
             "--- معلومات وملفات المتجر ---\n"
@@ -194,15 +195,24 @@ class AIClient:
         history: Sequence[ChatMessage],
         learned_style: str = "",
         customer_user_id: int | None = None,
+        complaint_time_iso: str = "",
     ) -> AIReply:
         system_prompt = self._build_system_prompt(customer_name, learned_style)
+        if complaint_time_iso:
+            system_prompt += f"\n\n[معلومة زمنية: وقت أول رسالة شكوى حالية من العميل = {complaint_time_iso}]"
         if self._provider == "openai_compatible":
             raw = await self._run_openai_with_tools(
-                system_prompt, history, customer_user_id=customer_user_id
+                system_prompt,
+                history,
+                customer_user_id=customer_user_id,
+                complaint_time_iso=complaint_time_iso,
             )
         elif self._provider == "gemini":
             raw = await self._run_gemini_with_tools(
-                system_prompt, history, customer_user_id=customer_user_id
+                system_prompt,
+                history,
+                customer_user_id=customer_user_id,
+                complaint_time_iso=complaint_time_iso,
             )
         else:
             raise AIClientError(f"Unsupported AI provider: {self._provider}")
@@ -213,17 +223,31 @@ class AIClient:
         return parsed
 
     async def _execute_tool(
-        self, name: str, args: dict[str, Any], customer_user_id: int | None = None
+        self,
+        name: str,
+        args: dict[str, Any],
+        customer_user_id: int | None = None,
+        complaint_time_iso: str = "",
     ) -> str:
         if name == "lookup_order":
             query = str(args.get("query", "")).strip()
-            result = await self._store_adapter.lookup_orders(query)
+            result = await self._store_adapter.lookup_orders(
+                query, complaint_time_iso=complaint_time_iso
+            )
             return json.dumps(result.to_prompt_dict(), ensure_ascii=False)
         if name == "lookup_transaction":
             tx_query = str(args.get("tx_id", "")).strip()
             result = await self._store_adapter.lookup_transaction(
                 tx_query, claiming_user_id=customer_user_id
             )
+            return json.dumps(result, ensure_ascii=False)
+        if name == "search_products":
+            query = str(args.get("query", "")).strip()
+            result = await self._store_adapter.search_products(query)
+            return json.dumps(result, ensure_ascii=False)
+        if name == "inspect_url":
+            url = str(args.get("url", "")).strip()
+            result = await self._store_adapter.inspect_url(url)
             return json.dumps(result, ensure_ascii=False)
         return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False)
 
@@ -232,6 +256,7 @@ class AIClient:
         system_prompt: str,
         history: Sequence[ChatMessage],
         customer_user_id: int | None = None,
+        complaint_time_iso: str = "",
     ) -> str:
         tools = [
             {
@@ -268,6 +293,40 @@ class AIClient:
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_products",
+                    "description": "البحث الحي في منتجات المتجر وأسعارها وأوصافها وشروطها الحالية في قاعدة البيانات.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "اسم المنتج أو كلمة بحث (أو فارغ لعرض أحدث المنتجات).",
+                            }
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "inspect_url",
+                    "description": "فحص رابط مرسل من العميل بأمان لمعرفة إن كان مزيفاً أم حقيقياً وقراءة محتواه لشرحه.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "description": "الرابط الكامل الذي يبدأ بـ http أو https.",
+                            }
+                        },
+                        "required": ["url"],
+                    },
+                },
+            },
         ]
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for item in history:
@@ -289,7 +348,10 @@ class AIClient:
                 except json.JSONDecodeError:
                     fn_args = {}
                 tool_output = await self._execute_tool(
-                    fn_name, fn_args, customer_user_id=customer_user_id
+                    fn_name,
+                    fn_args,
+                    customer_user_id=customer_user_id,
+                    complaint_time_iso=complaint_time_iso,
                 )
                 messages.append(
                     {
@@ -352,6 +414,7 @@ class AIClient:
         system_prompt: str,
         history: Sequence[ChatMessage],
         customer_user_id: int | None = None,
+        complaint_time_iso: str = "",
     ) -> str:
         tools = [
             {
@@ -384,6 +447,34 @@ class AIClient:
                             "required": ["tx_id"],
                         },
                     },
+                    {
+                        "name": "search_products",
+                        "description": "البحث الحي في منتجات المتجر وأسعارها وأوصافها وشروطها الحالية في قاعدة البيانات.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "query": {
+                                    "type": "STRING",
+                                    "description": "اسم المنتج أو كلمة بحث (أو فارغ لعرض أحدث المنتجات).",
+                                }
+                            },
+                            "required": ["query"],
+                        },
+                    },
+                    {
+                        "name": "inspect_url",
+                        "description": "فحص رابط مرسل من العميل بأمان لمعرفة إن كان مزيفاً أم حقيقياً وقراءة محتواه لشرحه.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "url": {
+                                    "type": "STRING",
+                                    "description": "الرابط الكامل الذي يبدأ بـ http أو https.",
+                                }
+                            },
+                            "required": ["url"],
+                        },
+                    },
                 ]
             }
         ]
@@ -405,7 +496,10 @@ class AIClient:
                 fn_name = call.get("name", "")
                 fn_args = call.get("args") or {}
                 tool_output = await self._execute_tool(
-                    fn_name, fn_args, customer_user_id=customer_user_id
+                    fn_name,
+                    fn_args,
+                    customer_user_id=customer_user_id,
+                    complaint_time_iso=complaint_time_iso,
                 )
                 response_parts.append(
                     {

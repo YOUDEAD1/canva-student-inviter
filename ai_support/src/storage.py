@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from cryptography.fernet import Fernet, InvalidToken
+from pymongo import MongoClient
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,13 @@ class CustomerState:
 class SupportStorage:
     """SQLite persistence for support sessions, customer state, learned style, and message history."""
 
-    def __init__(self, db_path: Path, encryption_key: str = "") -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        encryption_key: str = "",
+        mongo_uri: str = "",
+        mongo_db_name: str = "shop_db",
+    ) -> None:
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._fernet: Optional[Fernet] = (
@@ -38,6 +45,58 @@ class SupportStorage:
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._mongo_client: Optional[MongoClient] = (
+            MongoClient(mongo_uri, serverSelectionTimeoutMS=6000) if mongo_uri.strip() else None
+        )
+        self._mongo_db = (
+            self._mongo_client[mongo_db_name.strip() or "shop_db"]
+            if self._mongo_client is not None
+            else None
+        )
+        self._restore_from_mongo_if_empty()
+
+    def _restore_from_mongo_if_empty(self) -> None:
+        if self._mongo_db is None:
+            return
+        try:
+            count = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            if count == 0:
+                for c in self._mongo_db["ai_customers"].find({}).limit(500):
+                    with self._conn:
+                        self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO customers (user_id, username, full_name, paused, escalated, last_seen)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                int(c["user_id"]),
+                                str(c.get("username") or ""),
+                                str(c.get("full_name") or ""),
+                                1 if c.get("paused") else 0,
+                                1 if c.get("escalated") else 0,
+                                str(c.get("last_seen") or self._now_iso()),
+                            ),
+                        )
+                for m in self._mongo_db["ai_messages"].find({}).sort("_id", -1).limit(2000):
+                    with self._conn:
+                        self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO messages (user_id, tg_msg_id, role, content, created_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (
+                                int(m["user_id"]),
+                                m.get("tg_msg_id"),
+                                str(m.get("role") or "user"),
+                                str(m.get("content") or ""),
+                                str(m.get("created_at") or self._now_iso()),
+                            ),
+                        )
+            cfg = self._mongo_db["ai_support_config"].find_one({"_id": "main"}, {"learned_style": 1})
+            if cfg and cfg.get("learned_style") and not self.get_learned_style():
+                self.set_learned_style(str(cfg["learned_style"]))
+        except Exception:
+            pass
 
     def _init_schema(self) -> None:
         with self._conn:
@@ -77,6 +136,9 @@ class SupportStorage:
 
     def close(self) -> None:
         self._conn.close()
+        if self._mongo_client is not None:
+            self._mongo_client.close()
+            self._mongo_client = None
 
     @staticmethod
     def _now_iso() -> str:
@@ -142,14 +204,22 @@ class SupportStorage:
         return [k.strip() for k in decrypted.split(",") if k.strip()]
 
     def set_learned_style(self, summary: str) -> None:
+        cleaned = summary.strip()
         with self._conn:
             self._conn.execute(
                 """
                 INSERT INTO kv_store (key, value) VALUES ('learned_style', ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """,
-                (summary.strip(),),
+                (cleaned,),
             )
+        if self._mongo_db is not None and cleaned:
+            try:
+                self._mongo_db["ai_support_config"].update_one(
+                    {"_id": "main"}, {"$set": {"learned_style": cleaned}}, upsert=True
+                )
+            except Exception:
+                pass
 
     def get_learned_style(self) -> str:
         row = self._conn.execute(
@@ -191,6 +261,23 @@ class SupportStorage:
             )
         state = self.get_customer(user_id)
         assert state is not None
+        if self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_customers"].update_one(
+                    {"user_id": user_id},
+                    {
+                        "$set": {
+                            "user_id": user_id,
+                            "username": username,
+                            "full_name": full_name,
+                            "last_seen": now,
+                        },
+                        "$setOnInsert": {"paused": False, "escalated": False},
+                    },
+                    upsert=True,
+                )
+            except Exception:
+                pass
         return state
 
     def get_customer(self, user_id: int) -> Optional[CustomerState]:
@@ -240,7 +327,21 @@ class SupportStorage:
                 """,
                 (user_id, tg_msg_id, role, content, ts),
             )
-            return cur.rowcount > 0
+            inserted = cur.rowcount > 0
+        if inserted and self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_messages"].insert_one(
+                    {
+                        "user_id": user_id,
+                        "tg_msg_id": tg_msg_id,
+                        "role": role,
+                        "content": content,
+                        "created_at": ts,
+                    }
+                )
+            except Exception:
+                pass
+        return inserted
 
     def get_recent_messages(self, user_id: int, limit: int) -> list[ChatMessage]:
         rows = self._conn.execute(
