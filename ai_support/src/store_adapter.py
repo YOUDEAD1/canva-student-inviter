@@ -742,33 +742,49 @@ class StoreAdapter:
                 )
 
             onchain_check: dict[str, Any] = {}
-            if tx_query.startswith("0x") and len(tx_query) == 66:
-                try:
-                    with httpx.Client(timeout=6.0) as rpc:
-                        r = rpc.post(
-                            "https://bsc-dataseed.binance.org/",
-                            json={
-                                "jsonrpc": "2.0",
-                                "id": 1,
-                                "method": "eth_getTransactionReceipt",
-                                "params": [tx_query],
-                            },
-                        )
-                        data = r.json().get("result")
-                        if data:
-                            onchain_check = {
-                                "chain": "BSC",
-                                "confirmed": data.get("status") == "0x1",
-                                "block_number": int(data.get("blockNumber", "0x0"), 16),
-                                "to": data.get("to"),
-                            }
-                        else:
-                            onchain_check = {"chain": "BSC", "confirmed": False, "note": "not found on BSC"}
-                except Exception as exc:
-                    onchain_check = {"chain": "BSC", "error": str(exc)}
+            invalid_or_not_found = False
+            if tx_query.startswith("0x"):
+                if len(tx_query) != 66:
+                    invalid_or_not_found = True
+                    onchain_check = {"chain": "EVM", "confirmed": False, "note": "طول الـ TXID غير صحيح"}
+                else:
+                    try:
+                        with httpx.Client(timeout=6.0) as rpc:
+                            r = rpc.post(
+                                "https://bsc-dataseed.binance.org/",
+                                json={
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "method": "eth_getTransactionReceipt",
+                                    "params": [tx_query],
+                                },
+                            )
+                            data = r.json().get("result")
+                            if data:
+                                transfer_sig = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+                                actual_recipient = ""
+                                token_contract = str(data.get("to") or "")
+                                for lg in data.get("logs") or []:
+                                    topics = lg.get("topics") or []
+                                    if len(topics) >= 3 and str(topics[0]).lower() == transfer_sig:
+                                        actual_recipient = "0x" + str(topics[2])[-40:]
+                                        token_contract = str(lg.get("address") or token_contract)
+                                        break
+                                onchain_check = {
+                                    "chain": "BSC",
+                                    "confirmed": data.get("status") == "0x1",
+                                    "block_number": int(data.get("blockNumber", "0x0"), 16),
+                                    "actual_recipient_wallet": actual_recipient or token_contract,
+                                    "token_contract": token_contract,
+                                }
+                            else:
+                                invalid_or_not_found = True
+                                onchain_check = {"chain": "BSC", "confirmed": False, "note": "not found on BSC"}
+                    except Exception as exc:
+                        onchain_check = {"chain": "BSC", "error": str(exc)}
 
-            # Reserve/lock unclaimed TXID in ai_tx_claims to prevent double-claims/fraud
-            if not matches and claiming_user_id is not None:
+            # Reserve/lock valid unclaimed TXID in ai_tx_claims to prevent double-claims/fraud
+            if not matches and claiming_user_id is not None and not invalid_or_not_found:
                 db["ai_tx_claims"].update_one(
                     {"tx_id": tx_query},
                     {
@@ -788,9 +804,10 @@ class StoreAdapter:
                 "found": len(matches) > 0,
                 "claiming_user_id": claiming_user_id,
                 "impersonation_alert": impersonation_alert,
+                "invalid_or_not_found_txid": invalid_or_not_found,
                 "matches": matches,
                 "onchain_check": onchain_check,
-                "reserved_in_db": not matches and claiming_user_id is not None,
+                "reserved_in_db": not matches and claiming_user_id is not None and not invalid_or_not_found,
             }
         except Exception as exc:
             return {
