@@ -400,7 +400,7 @@ class StoreAdapter:
                 filt = {"$or": [{"name_ar": rx}, {"name_en": rx}, {"desc_ar": rx}, {"desc_en": rx}]}
             items = []
             for p in db["products"].find(
-                filt, {"id": 1, "name_ar": 1, "name_en": 1, "price": 1, "desc_ar": 1, "desc_en": 1}
+                filt, {"id": 1, "name_ar": 1, "name_en": 1, "price": 1, "cost": 1, "desc_ar": 1, "desc_en": 1}
             ).limit(8):
                 items.append(
                     {
@@ -408,6 +408,7 @@ class StoreAdapter:
                         "name_ar": str(p.get("name_ar") or ""),
                         "name_en": str(p.get("name_en") or ""),
                         "price_usd": p.get("price"),
+                        "internal_cost_usd": p.get("cost"),
                         "desc_ar": str(p.get("desc_ar") or "")[:400],
                         "desc_en": str(p.get("desc_en") or "")[:400],
                     }
