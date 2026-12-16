@@ -402,6 +402,79 @@ class StoreAdapter:
                         )
                     )
 
+            def _join_codes(raw_codes: Any) -> str:
+                if isinstance(raw_codes, list):
+                    return "\n".join(str(c) for c in raw_codes if c is not None)
+                return str(raw_codes or "")
+
+            if len(records) < 5:
+                api_filters: list[dict[str, Any]] = [{"order_id": query}]
+                if ObjectId.is_valid(query):
+                    api_filters.append({"_id": ObjectId(query)})
+                if user_id is not None:
+                    api_filters.append({"api_user_id": user_id})
+                for doc in db["api_orders"].find({"$or": api_filters}).sort("_id", -1).limit(5 - len(records)):
+                    prod = get_product(doc.get("product_id"))
+                    pname = str(
+                        doc.get("product_name")
+                        or prod.get("name_ar")
+                        or prod.get("name_en")
+                        or doc.get("product_id")
+                        or ""
+                    )
+                    desc = str(prod.get("desc_ar") or prod.get("desc_en") or "")
+                    owner_uid = doc.get("api_user_id")
+                    is_owner = (
+                        requesting_user_id is not None
+                        and owner_uid is not None
+                        and int(owner_uid) == int(requesting_user_id)
+                    )
+                    codes_str = _join_codes(doc.get("codes"))
+                    creds = codes_str[:300] if is_owner else ""
+                    records.append(
+                        self._build_order_record(
+                            order_id=str(doc.get("order_id") or doc.get("_id")),
+                            customer_id=str(owner_uid or ""),
+                            product_name=pname,
+                            purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
+                            desc=desc,
+                            status=str(doc.get("status") or ("delivered" if codes_str else "unknown")),
+                            complaint_dt=complaint_dt,
+                            delivered_email=self._extract_email_only(codes_str),
+                            delivered_credentials=creds,
+                        )
+                    )
+
+            if len(records) < 5:
+                ext_filters: list[dict[str, Any]] = [{"order_id": query}, {"ext_order_id": query}]
+                if ObjectId.is_valid(query):
+                    ext_filters.append({"_id": ObjectId(query)})
+                if user_id is not None:
+                    ext_filters.append({"user_id": user_id})
+                for doc in db["ext_orders"].find({"$or": ext_filters}).sort("_id", -1).limit(5 - len(records)):
+                    owner_uid = doc.get("user_id")
+                    is_owner = (
+                        requesting_user_id is not None
+                        and owner_uid is not None
+                        and int(owner_uid) == int(requesting_user_id)
+                    )
+                    codes_str = _join_codes(doc.get("codes"))
+                    creds = codes_str[:300] if is_owner else ""
+                    pname = str(doc.get("product_name") or doc.get("ext_product_id") or "")
+                    records.append(
+                        self._build_order_record(
+                            order_id=str(doc.get("order_id") or doc.get("ext_order_id") or doc.get("_id")),
+                            customer_id=str(owner_uid or ""),
+                            product_name=pname,
+                            purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
+                            desc="",
+                            status=str(doc.get("status") or "unknown"),
+                            complaint_dt=complaint_dt,
+                            delivered_email=self._extract_email_only(codes_str),
+                            delivered_credentials=creds,
+                        )
+                    )
+
             return StoreLookupResult(
                 configured=True,
                 found=len(records) > 0,
@@ -552,6 +625,17 @@ class StoreAdapter:
                         }
                         for d in db["pending_deposits"].find({"user_id": uid}).sort("_id", -1).limit(3)
                     ]
+                    recent_canva_jobs = [
+                        {
+                            "order_id": str(j.get("order_id") or ""),
+                            "product_name": str(j.get("product_name") or ""),
+                            "email": str(j.get("email") or ""),
+                            "status": str(j.get("status") or ""),
+                            "error": str(j.get("error") or ""),
+                            "created_at": _format_ts(j.get("created_at"), j.get("_id")),
+                        }
+                        for j in db["canva_invite_jobs"].find({"user_id": uid}).sort("_id", -1).limit(3)
+                    ]
                     customer_info = {
                         "user_id": uid,
                         "username": u.get("username"),
@@ -561,6 +645,7 @@ class StoreAdapter:
                         "joined_at": _format_ts(u.get("created_at"), u.get("_id")),
                         "referral_earned_usd": u.get("ref_v2_earned"),
                         "recent_pending_deposits": recent_deps,
+                        "recent_canva_invite_jobs": recent_canva_jobs,
                     }
 
             return {
@@ -673,8 +758,15 @@ class StoreAdapter:
                     }
                 )
 
+            tx_no_0x = tx_query[2:] if tx_query.lower().startswith("0x") else tx_query
+            tx_with_0x = tx_query if tx_query.lower().startswith("0x") else f"0x{tx_query}"
+            tx_variants = list(
+                dict.fromkeys([tx_query, tx_no_0x, tx_with_0x, tx_no_0x.lower(), tx_with_0x.lower()])
+            )
+            tx_in = {"$in": tx_variants}
+
             for doc in db["used_transactions"].find(
-                {"$or": [{"transaction_id": tx_query}, {"display_transaction_id": tx_query}]}
+                {"$or": [{"transaction_id": tx_in}, {"display_transaction_id": tx_in}]}
             ).limit(5):
                 _record(
                     "used_transactions",
@@ -686,7 +778,7 @@ class StoreAdapter:
                     _format_ts(doc.get("created_at"), doc.get("_id")),
                 )
 
-            for doc in db["onchain_claims"].find({"tx": tx_query}).limit(5):
+            for doc in db["onchain_claims"].find({"tx": tx_in}).limit(5):
                 _record(
                     "onchain_claims",
                     str(doc.get("tx") or tx_query),
@@ -698,7 +790,7 @@ class StoreAdapter:
                 )
 
             for doc in db["wrong_net_deposits"].find(
-                {"$or": [{"tx": tx_query}, {"tx_raw": tx_query}, {"pending_id": tx_query}]}
+                {"$or": [{"tx": tx_in}, {"tx_raw": tx_in}, {"pending_id": tx_in}]}
             ).limit(5):
                 _record(
                     "wrong_net_deposits",
@@ -710,7 +802,7 @@ class StoreAdapter:
                     _format_ts(doc.get("at"), doc.get("_id")),
                 )
 
-            for doc in db["wrong_amount_deposits"].find({"tx_id": tx_query}).limit(5):
+            for doc in db["wrong_amount_deposits"].find({"tx_id": tx_in}).limit(5):
                 _record(
                     "wrong_amount_deposits",
                     str(doc.get("tx_id") or tx_query),
@@ -721,7 +813,7 @@ class StoreAdapter:
                     _format_ts(doc.get("timestamp"), doc.get("_id")),
                 )
 
-            for doc in db["pending_deposits"].find({"pending_id": tx_query}).limit(3):
+            for doc in db["pending_deposits"].find({"pending_id": tx_in}).limit(3):
                 _record(
                     "pending_deposits",
                     str(doc.get("pending_id") or tx_query),
@@ -732,7 +824,7 @@ class StoreAdapter:
                     _format_ts(doc.get("created_at"), doc.get("_id")),
                 )
 
-            for doc in db["ai_tx_claims"].find({"tx_id": tx_query}).limit(3):
+            for doc in db["ai_tx_claims"].find({"tx_id": tx_in}).limit(3):
                 _record(
                     "ai_tx_claims",
                     str(doc.get("tx_id") or tx_query),
@@ -745,7 +837,7 @@ class StoreAdapter:
 
             onchain_check: dict[str, Any] = {}
             invalid_or_not_found = False
-            if tx_query.startswith("0x"):
+            if tx_query.lower().startswith("0x"):
                 if len(tx_query) != 66:
                     invalid_or_not_found = True
                     onchain_check = {"chain": "EVM", "confirmed": False, "note": "طول الـ TXID غير صحيح"}
@@ -758,7 +850,7 @@ class StoreAdapter:
                                     "jsonrpc": "2.0",
                                     "id": 1,
                                     "method": "eth_getTransactionReceipt",
-                                    "params": [tx_query],
+                                    "params": [tx_with_0x.lower()],
                                 },
                             )
                             data = r.json().get("result")
@@ -784,11 +876,51 @@ class StoreAdapter:
                                 onchain_check = {"chain": "BSC", "confirmed": False, "note": "not found on BSC"}
                     except Exception as exc:
                         onchain_check = {"chain": "BSC", "error": str(exc)}
+            elif re.fullmatch(r"[0-9a-fA-F]{64}", tx_no_0x):
+                try:
+                    with httpx.Client(timeout=6.0) as rpc:
+                        tron_resp = rpc.post(
+                            "https://api.trongrid.io/wallet/gettransactioninfobyid",
+                            json={"value": tx_no_0x},
+                        )
+                        tron_data = tron_resp.json() if tron_resp.status_code == 200 else {}
+                        if isinstance(tron_data, dict) and tron_data.get("id"):
+                            receipt_res = str((tron_data.get("receipt") or {}).get("result") or "SUCCESS")
+                            onchain_check = {
+                                "chain": "TRON",
+                                "confirmed": receipt_res == "SUCCESS",
+                                "block_number": tron_data.get("blockNumber"),
+                                "receipt_result": receipt_res,
+                            }
+                        else:
+                            ltc_resp = rpc.get(
+                                f"https://api.blockcypher.com/v1/ltc/main/txs/{tx_no_0x}"
+                            )
+                            if ltc_resp.status_code == 200:
+                                ltc_data = ltc_resp.json()
+                                if isinstance(ltc_data, dict) and ltc_data.get("hash"):
+                                    confs = int(ltc_data.get("confirmations") or 0)
+                                    onchain_check = {
+                                        "chain": "LTC",
+                                        "confirmed": confs > 0,
+                                        "confirmations": confs,
+                                        "block_height": ltc_data.get("block_height"),
+                                        "total_satoshis": ltc_data.get("total"),
+                                    }
+                            if not onchain_check:
+                                invalid_or_not_found = True
+                                onchain_check = {
+                                    "chain": "TRON/LTC",
+                                    "confirmed": False,
+                                    "note": "not found on TRON or LTC",
+                                }
+                except Exception as exc:
+                    onchain_check = {"chain": "TRON/LTC", "error": str(exc)}
 
             # Reserve/lock valid unclaimed TXID in ai_tx_claims to prevent double-claims/fraud
             if not matches and claiming_user_id is not None and not invalid_or_not_found:
                 db["ai_tx_claims"].update_one(
-                    {"tx_id": tx_query},
+                    {"tx_id": tx_in},
                     {
                         "$setOnInsert": {
                             "tx_id": tx_query,
