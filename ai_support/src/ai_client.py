@@ -63,13 +63,29 @@ def _detect_customer_language(history: Sequence[ChatMessage]) -> str:
     return "the same language as the customer"
 
 
-def parse_ai_response(raw_text: str) -> AIReply:
-    """Strip internal escalation marker and any leaked tool-call tags."""
+def redact_sensitive_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Hard runtime filter preventing any session string, API key, bot token, or DB URI from leaking."""
+    out = text
+    out = re.sub(r"mongodb\+srv://[^\s\"']+", "[REDACTED]", out)
+    out = re.sub(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b", "[REDACTED]", out)
+    out = re.sub(r"(?:sk-|AIza|AQ\.)[A-Za-z0-9._-]{12,}", "[REDACTED]", out)
+    # Telethon StringSession starts with '1' followed by 100+ base64url chars
+    out = re.sub(r"\b1[A-Za-z0-9_-]{80,}=*\b", "[REDACTED]", out)
+    for sec in extra_secrets:
+        s = str(sec or "").strip()
+        if len(s) >= 8 and s in out:
+            out = out.replace(s, "[REDACTED]")
+    return out
+
+
+def parse_ai_response(raw_text: str, extra_secrets: Sequence[str] = ()) -> AIReply:
+    """Strip internal escalation marker and any leaked tool-call tags or secrets."""
     cleaned = re.sub(r"<call:[^>]+/>", "", raw_text, flags=re.DOTALL).strip()
     cleaned = re.sub(r"\*?\(جاري البحث[^)]*\)\*?", "", cleaned).strip()
     escalated = ESCALATE_TAG in cleaned
     if escalated:
         cleaned = cleaned.replace(ESCALATE_TAG, "").strip()
+    cleaned = redact_sensitive_text(cleaned, extra_secrets=extra_secrets)
     return AIReply(text=cleaned, escalated=escalated)
 
 
@@ -297,7 +313,7 @@ class AIClient:
         else:
             raise AIClientError(f"Unsupported AI provider: {self._provider}")
 
-        parsed = parse_ai_response(raw)
+        parsed = parse_ai_response(raw, extra_secrets=self._api_keys)
         if not parsed.text:
             raise AIClientError("AI provider returned an empty reply")
         if self._force_escalate and not parsed.escalated:
@@ -354,9 +370,7 @@ class AIClient:
 
     @staticmethod
     def _redact_secrets(text: str) -> str:
-        text = re.sub(r"mongodb\+srv://[^\s\"']+", "[REDACTED_DB_URI]", text)
-        text = re.sub(r"(?:sk-|AIza|AQ\.)[A-Za-z0-9._-]{12,}", "[REDACTED_KEY]", text)
-        return text
+        return redact_sensitive_text(text)
 
     def _search_local_docs(self, query: str) -> list[dict[str, str]]:
         cleaned = query.strip().lower()

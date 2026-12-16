@@ -16,7 +16,7 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 from telethon.tl.types import User
 
-from .ai_client import AIClient, AIClientError
+from .ai_client import AIClient, AIClientError, redact_sensitive_text
 from .config import AppConfig
 from .storage import CustomerState, SupportStorage
 
@@ -468,9 +468,18 @@ class SupportWorker:
                 async with self._client.action(user_id, "typing"):
                     await asyncio.sleep(self._config.typing_delay_seconds)
 
-            sent = await self._client.send_message(user_id, ai_reply.text)
+            safe_text = redact_sensitive_text(
+                ai_reply.text,
+                extra_secrets=(
+                    self._config.tg_bot_token,
+                    self._config.mongo_uri,
+                    self._config.session_encryption_key,
+                    self._storage.get_support_session(),
+                ),
+            )
+            sent = await self._client.send_message(user_id, safe_text)
             self._storage.add_message(
-                user_id, "assistant", ai_reply.text, tg_msg_id=sent.id
+                user_id, "assistant", safe_text, tg_msg_id=sent.id
             )
 
             if ai_reply.escalated:
