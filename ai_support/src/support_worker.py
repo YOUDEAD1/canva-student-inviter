@@ -103,6 +103,11 @@ class SupportWorker:
                 self._handle_outgoing_message,
                 events.NewMessage(outgoing=True, func=lambda e: e.is_private),
             )
+            # Warm Telethon entity cache for recent dialogs
+            try:
+                await client.get_dialogs(limit=100)
+            except Exception:
+                pass
             logger.info("SupportWorker started as %s", self._account_label)
             return self._account_label
         except Exception:
@@ -241,10 +246,23 @@ class SupportWorker:
         results.extend(self._storage.search_supplier_files(cleaned, limit=5))
         return results
 
-    async def send_manual_reply(self, user_id: int, text: str) -> None:
+    async def send_manual_reply(self, user_id: int, text: str, username: str = "") -> None:
         if not self.is_connected or self._client is None:
             raise RuntimeError("Support account is not connected")
-        sent = await self._client.send_message(user_id, text)
+        target: int | str = user_id
+        try:
+            await self._client.get_input_entity(user_id)
+        except Exception:
+            uname = username.strip().lstrip("@")
+            if not uname:
+                cust = self._storage.get_customer(user_id)
+                if cust and cust.username:
+                    uname = cust.username.strip().lstrip("@")
+            if uname:
+                target = uname
+            else:
+                await self._client.get_dialogs(limit=200)
+        sent = await self._client.send_message(target, text)
         self._storage.add_message(user_id, "assistant", text, tg_msg_id=sent.id)
 
     async def _handle_outgoing_message(self, event: events.NewMessage.Event) -> None:

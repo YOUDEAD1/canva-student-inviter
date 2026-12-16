@@ -194,9 +194,12 @@ class MongoWorkerRunner:
             for item in pending_sends:
                 try:
                     target_id = int(item.get("target_id"))
+                    target_uname = str(item.get("username") or "").strip()
                     msg_text = str(item.get("text") or "").strip()
                     if target_id and msg_text:
-                        await self._worker.send_manual_reply(target_id, msg_text)
+                        await self._worker.send_manual_reply(
+                            target_id, msg_text, username=target_uname
+                        )
                 except Exception as exc:
                     logger.warning("Failed pending_send %s: %s", item, exc)
             await asyncio.to_thread(
