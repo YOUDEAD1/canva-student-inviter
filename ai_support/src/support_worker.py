@@ -416,19 +416,47 @@ class SupportWorker:
         if customer is None or customer.paused:
             return
 
-        history = self._storage.get_recent_messages(
-            user_id, self._config.max_history_messages
-        )
+        # Fetch live recent messages directly from Telegram so AI always sees the full thread
+        live_msgs = []
+        try:
+            async for m in self._client.iter_messages(user_id, limit=25):
+                if m is None:
+                    continue
+                m_text = (m.message or "").strip()
+                if not m_text and m.media:
+                    m_text = "[Customer sent an image/attachment]" if not m.out else "[Sent attachment]"
+                if not m_text:
+                    continue
+                m_dt = m.date
+                if m_dt is not None and m_dt.tzinfo is None:
+                    m_dt = m_dt.replace(tzinfo=timezone.utc)
+                m_ts = m_dt.isoformat() if m_dt else ""
+                m_role = "assistant" if m.out else "user"
+                self._storage.add_message(user_id, m_role, m_text, tg_msg_id=m.id, created_at=m_ts)
+                live_msgs.append((m_role, m_text, m_ts))
+        except Exception as exc:
+            logger.warning("Live Telegram history fetch failed for %s: %s", user_id, exc)
+
+        if live_msgs:
+            from .storage import ChatMessage
+            history = [
+                ChatMessage(role=r, content=t, created_at=ts)
+                for r, t, ts in reversed(live_msgs)
+            ]
+        else:
+            history = self._storage.get_recent_messages(
+                user_id, max(20, self._config.max_history_messages)
+            )
         if not history:
             return
 
-        # Keep only the current conversation session (break on >6h time gap)
+        # Keep active conversation thread (break only on >48h time gap)
         session_history = [history[-1]]
         for idx in range(len(history) - 2, -1, -1):
             try:
                 t_next = datetime.fromisoformat(session_history[0].created_at.replace("Z", "+00:00"))
                 t_prev = datetime.fromisoformat(history[idx].created_at.replace("Z", "+00:00"))
-                if (t_next - t_prev) > timedelta(hours=6):
+                if (t_next - t_prev) > timedelta(hours=48):
                     break
             except Exception:
                 pass
