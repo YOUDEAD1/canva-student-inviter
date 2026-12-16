@@ -1,5 +1,6 @@
 @echo off
 setlocal
-schtasks /End /TN "CanvaStudentInviterWorker" >nul 2>&1
-schtasks /Delete /TN "CanvaStudentInviterWorker" /F
-echo Removed CanvaStudentInviterWorker startup task.
+set "VBS_PATH=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\CanvaStudentInviterWorker.vbs"
+if exist "%VBS_PATH%" del /f /q "%VBS_PATH%"
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*canva-student-inviter*worker.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
+echo Removed startup launcher and stopped background worker.
