@@ -126,6 +126,9 @@ def parse_warranty_info(desc: str, product_name: str = "") -> tuple[Optional[boo
         mins = int(m_min.group(1)) if m_min else 0
         return False, mins, desc.strip()[:350] or product_name
 
+    if "حتى تسجيل الدخول" in combined or "until login" in lowered or "login warranty" in lowered:
+        return True, 30, desc.strip()[:350] or product_name
+
     # Look for explicit warranty duration
     patterns = [
         (r"(\d+)\s*(?:دقيقة|دقائق|min|mins|minute|minutes)", 1),
@@ -461,13 +464,22 @@ class StoreAdapter:
                     codes_str = _join_codes(doc.get("codes"))
                     creds = codes_str[:300] if is_owner else ""
                     pname = str(doc.get("product_name") or doc.get("ext_product_id") or "")
+                    ext_desc = ""
+                    ext_pid = str(doc.get("ext_product_id") or "").strip()
+                    if ext_pid and ObjectId.is_valid(ext_pid):
+                        ep = db["ext_products"].find_one(
+                            {"_id": ObjectId(ext_pid)},
+                            {"desc_ar": 1, "desc_en": 1, "desc": 1},
+                        )
+                        if ep:
+                            ext_desc = str(ep.get("desc_ar") or ep.get("desc_en") or ep.get("desc") or "")
                     records.append(
                         self._build_order_record(
                             order_id=str(doc.get("order_id") or doc.get("ext_order_id") or doc.get("_id")),
                             customer_id=str(owner_uid or ""),
                             product_name=pname,
                             purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
-                            desc="",
+                            desc=ext_desc,
                             status=str(doc.get("status") or "unknown"),
                             complaint_dt=complaint_dt,
                             delivered_email=self._extract_email_only(codes_str),
