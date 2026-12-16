@@ -10,6 +10,7 @@ from .ai_client import AIClient
 from .config import ConfigError, load_config
 from .storage import SupportStorage
 from .store_adapter import StoreAdapter
+from .worker_runner import MongoWorkerRunner
 
 logging.basicConfig(
     level=logging.INFO,
@@ -69,7 +70,17 @@ async def _run() -> None:
         store_adapter=store_adapter,
         language=config.bot_language,
     )
-    bot = AdminBot(config=config, storage=storage, ai_client=ai_client)
+    worker_only = os.getenv("WORKER_ONLY", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    runner = (
+        MongoWorkerRunner(config=config, storage=storage, ai_client=ai_client)
+        if worker_only and config.mongo_uri
+        else AdminBot(config=config, storage=storage, ai_client=ai_client)
+    )
     enable_health = os.getenv("ENABLE_HEALTH_SERVER", "true").strip().lower() in {
         "1",
         "true",
@@ -78,12 +89,12 @@ async def _run() -> None:
     }
     health_server = await _start_health_server() if enable_health else None
     try:
-        await bot.start()
+        await runner.start()
     finally:
         if health_server is not None:
             health_server.close()
             await health_server.wait_closed()
-        await bot.stop()
+        await runner.stop()
         await ai_client.close()
         await store_adapter.close()
         storage.close()
