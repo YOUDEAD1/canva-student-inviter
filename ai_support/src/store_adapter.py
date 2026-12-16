@@ -730,12 +730,67 @@ class StoreAdapter:
                     _format_ts(doc.get("created_at"), doc.get("_id")),
                 )
 
+            for doc in db["ai_tx_claims"].find({"tx_id": tx_query}).limit(3):
+                _record(
+                    "ai_tx_claims",
+                    str(doc.get("tx_id") or tx_query),
+                    doc.get("claiming_user_id"),
+                    "",
+                    "reserved_claim",
+                    str(doc.get("status") or "reserved_for_review"),
+                    _format_ts(doc.get("created_at"), doc.get("_id")),
+                )
+
+            onchain_check: dict[str, Any] = {}
+            if tx_query.startswith("0x") and len(tx_query) == 66:
+                try:
+                    with httpx.Client(timeout=6.0) as rpc:
+                        r = rpc.post(
+                            "https://bsc-dataseed.binance.org/",
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "eth_getTransactionReceipt",
+                                "params": [tx_query],
+                            },
+                        )
+                        data = r.json().get("result")
+                        if data:
+                            onchain_check = {
+                                "chain": "BSC",
+                                "confirmed": data.get("status") == "0x1",
+                                "block_number": int(data.get("blockNumber", "0x0"), 16),
+                                "to": data.get("to"),
+                            }
+                        else:
+                            onchain_check = {"chain": "BSC", "confirmed": False, "note": "not found on BSC"}
+                except Exception as exc:
+                    onchain_check = {"chain": "BSC", "error": str(exc)}
+
+            # Reserve/lock unclaimed TXID in ai_tx_claims to prevent double-claims/fraud
+            if not matches and claiming_user_id is not None:
+                db["ai_tx_claims"].update_one(
+                    {"tx_id": tx_query},
+                    {
+                        "$setOnInsert": {
+                            "tx_id": tx_query,
+                            "claiming_user_id": int(claiming_user_id),
+                            "status": "reserved_for_review",
+                            "onchain": onchain_check,
+                            "created_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    },
+                    upsert=True,
+                )
+
             return {
                 "configured": True,
                 "found": len(matches) > 0,
                 "claiming_user_id": claiming_user_id,
                 "impersonation_alert": impersonation_alert,
                 "matches": matches,
+                "onchain_check": onchain_check,
+                "reserved_in_db": not matches and claiming_user_id is not None,
             }
         except Exception as exc:
             return {
