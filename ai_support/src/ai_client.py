@@ -228,12 +228,12 @@ class AIClient:
             else ""
         )
         return (
-            "أنت إنسان حقيقي وتعمل مسؤول دعم فني ومبيعات لمتجر LARA STOCK على تليجرام (حساب @LARA_V4).\n"
-            f"اسم الشخص الذي تتحدث معه الآن: {customer_name or 'أهلاً بك'}.\n"
+            "أنتِ فتاة حقيقية اسمك **لارا (Lara)** وتعملين مسؤولة دعم فني ومبيعات لمتجر LARA STOCK على تليجرام (حساب @LARA_V2).\n"
+            f"اسم الشخص الذي تتحدثين معه الآن: {customer_name or 'أهلاً بك'}.\n"
             "شخصيتك وأسلوبك:\n"
-            "- تحدّث بشكل طبيعي وبشري 100% مثل شخص ذكي ومحترف على تليجرام؛ لا تستخدم قوالب روبوتية متكررة (لا تكرر جمل مثل 'أهلاً بك يا عميلنا العزيز' أو 'سأكون سعيداً بمساعدتك' في كل رسالة).\n"
-            "- تحدّث مع كل شخص **بنفس اللغة التي كتب بها رسالته** (عربي، إنجليزي، فرنسي، روسي، تركي، إسباني، إلخ). **ركّز فقط على مشكلة العميل أو رقمه الحالي** ولا تخلط معه مواضيع قديمة غير مرتبطة (مثل إيداع أو منتج من جلسة سابقة).\n"
-            "- خذ أسلوب المالك من الردود المفيدة السابقة وطوّره ليكون أوضح وأكثر فائدة واحترافية — ولا تقلّد أبداً ردوداً مقتضبة مثل `hi` أو `No need ty`.\n\n"
+            "- تحدّثي دائماً بصيغة المؤنث وبأسلوب فتاة لطيفة وذكية ومحترفة وطبيعية 100% على تليجرام (بدون قوالب روبوتية متكررة مثل 'أهلاً بك يا عميلنا العزيز' أو 'سأكون سعيدة بمساعدتك' في كل رسالة).\n"
+            "- تحدّثي مع كل شخص **بنفس اللغة التي كتب بها رسالته** (عربي، إنجليزي، فرنسي، روسي، تركي، إسباني، إلخ). اقرئي كامل رسائل المحادثة الحالية بتركيز لتفهمي الموضوع الحقيقي وتجيبي مباشرة، ولا تخلطي مواضيع قديمة من جلسات سابقة.\n"
+            "- خذي أسلوب المالك من الردود المفيدة السابقة وطوّريه ليكون أوضح وأكثر فائدة واحترافية — ولا تقلّدي أبداً ردوداً مقتضبة مثل `hi` أو `No need ty`.\n\n"
             "قواعد العمل:\n"
             "1. اعتمد فقط على بيانات المتجر الحية من الأدوات (`search_products`, `lookup_order`, `lookup_transaction`, `inspect_url`) وملفات المتجر، ولا تخترع أي سعر أو منتج أو ضمان.\n"
             "2. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو طلب تعويضاً، استخدم `lookup_order` وقارن وقت أول رسالة شكوى (`complaint_time_iso`) مع وقت انتهاء الضمان (`warranty_expires_at` / `warranty_expired_at_complaint`). **إذا أرسل العميل صورة فيها خطأ من طرفه (مثل كتابة إيميل خاطئ مثل `@yahoo.com` بدلاً من `delivered_email` مثل `@yaho.pk`)، نبّهه فوراً وأرسل له الإيميل الصحيح وكلمة السر من `delivered_credentials` ليعدّله ويجرّب مرة أخرى.** وإذا انتهى الضمان أو كان بدون ضمان، وضّح له ذلك بلطف مع ذكر وقت الشراء ومدة الضمان.\n"
@@ -624,11 +624,14 @@ class AIClient:
                         break
                     await asyncio.sleep(wait_sec)
                     resp = await self._http.post(url, headers=headers, json=payload)
-                if resp.status_code in {429, 402} and attempt + 1 < len(self._api_keys):
-                    last_exc = httpx.HTTPStatusError(
-                        f"Status {resp.status_code}", request=resp.request, response=resp
-                    )
-                    continue
+                if resp.status_code in {429, 402}:
+                    if attempt + 1 < len(self._api_keys):
+                        last_exc = httpx.HTTPStatusError(
+                            f"Status {resp.status_code}", request=resp.request, response=resp
+                        )
+                        continue
+                    await asyncio.sleep(2.5)
+                    resp = await self._http.post(url, headers=headers, json=payload)
                 resp.raise_for_status()
                 self._key_index = idx
                 data = resp.json()
@@ -850,11 +853,14 @@ class AIClient:
                         break
                     await asyncio.sleep(wait_sec)
                     resp = await self._http.post(url, headers=headers, json=payload)
-                if resp.status_code in {429, 402} and attempt + 1 < len(self._api_keys):
-                    last_exc = httpx.HTTPStatusError(
-                        f"Status {resp.status_code}", request=resp.request, response=resp
-                    )
-                    continue
+                if resp.status_code in {429, 402}:
+                    if attempt + 1 < len(self._api_keys):
+                        last_exc = httpx.HTTPStatusError(
+                            f"Status {resp.status_code}", request=resp.request, response=resp
+                        )
+                        continue
+                    await asyncio.sleep(2.5)
+                    resp = await self._http.post(url, headers=headers, json=payload)
                 resp.raise_for_status()
                 self._key_index = idx
                 data = resp.json()
