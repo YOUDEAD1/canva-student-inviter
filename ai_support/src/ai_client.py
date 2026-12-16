@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -29,12 +30,29 @@ class AIClientError(RuntimeError):
 
 
 def parse_ai_response(raw_text: str) -> AIReply:
-    """Strip internal escalation marker and detect if human handoff was requested."""
-    cleaned = raw_text.strip()
+    """Strip internal escalation marker and any leaked tool-call tags."""
+    cleaned = re.sub(r"<call:[^>]+/>", "", raw_text, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"\*?\(جاري البحث[^)]*\)\*?", "", cleaned).strip()
     escalated = ESCALATE_TAG in cleaned
     if escalated:
         cleaned = cleaned.replace(ESCALATE_TAG, "").strip()
     return AIReply(text=cleaned, escalated=escalated)
+
+
+def _extract_text_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
+    """Parse fallback <call:default_api:name{key: val}/> blocks if Gemini emits them as text."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for match in re.finditer(r"<call:(?:default_api:)?([a-zA-Z0-9_]+)\{([^}]*)\}\s*/>", text, flags=re.DOTALL):
+        fn_name = match.group(1).strip()
+        body = match.group(2).strip()
+        args: dict[str, Any] = {}
+        # Handle single or multi-line key: value pairs
+        for kv in re.finditer(r"([a-zA-Z0-9_]+)\s*:\s*(.*?)(?=(?:\n\s*[a-zA-Z0-9_]+\s*:)|\Z)", body, flags=re.DOTALL):
+            k = kv.group(1).strip()
+            v = kv.group(2).strip().rstrip(",").strip('"').strip("'")
+            args[k] = v
+        calls.append((fn_name, args))
+    return calls
 
 
 def load_knowledge_base(knowledge_file: Path, store_docs_dir: Path | None = None) -> str:
@@ -536,7 +554,22 @@ class AIClient:
             fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
             if not fn_calls:
                 texts = [p["text"] for p in parts if "text" in p]
-                return "\n".join(texts).strip()
+                joined = "\n".join(texts).strip()
+                text_calls = _extract_text_tool_calls(joined)
+                if not text_calls:
+                    return joined
+                contents.append({"role": "model", "parts": parts})
+                tool_texts = []
+                for fn_name, fn_args in text_calls:
+                    tool_output = await self._execute_tool(
+                        fn_name,
+                        fn_args,
+                        customer_user_id=customer_user_id,
+                        complaint_time_iso=complaint_time_iso,
+                    )
+                    tool_texts.append(f"[نتيجة الأداة {fn_name}]: {tool_output}")
+                contents.append({"role": "user", "parts": [{"text": "\n".join(tool_texts)}]})
+                continue
 
             contents.append({"role": "model", "parts": parts})
             response_parts = []
