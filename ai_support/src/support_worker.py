@@ -389,7 +389,6 @@ class SupportWorker:
             )
 
             if ai_reply.escalated:
-                self._storage.set_customer_paused(user_id, paused=True, escalated=True)
                 updated = self._storage.get_customer(user_id) or customer
                 await self._on_escalate(updated, latest_text, ai_reply.text)
 
