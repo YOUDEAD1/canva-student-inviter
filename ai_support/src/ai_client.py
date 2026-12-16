@@ -597,7 +597,7 @@ class AIClient:
             else:
                 messages.append({"role": role, "content": content_text})
 
-        for _ in range(3):
+        for _ in range(6):
             msg = await self._openai_messages_call(messages, tools=tools)
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
@@ -624,7 +624,8 @@ class AIClient:
                         "content": tool_output,
                     }
                 )
-        raise AIClientError("Exceeded maximum tool-call rounds")
+        final_msg = await self._openai_messages_call(messages, tools=None)
+        return str(final_msg.get("content") or "")
 
     async def _openai_raw(
         self, system_prompt: str, history: Sequence[ChatMessage], tools: list[dict] | None
@@ -833,7 +834,7 @@ class AIClient:
         if not contents or contents[-1]["role"] == "model":
             contents.append({"role": "user", "parts": [{"text": "يرجى المتابعة والرد على العميل."}]})
 
-        for _ in range(3):
+        for _ in range(6):
             parts = await self._gemini_contents_call(system_prompt, contents, tools=tools)
             fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
             if not fn_calls:
@@ -876,7 +877,9 @@ class AIClient:
                 )
             contents.append({"role": "user", "parts": response_parts})
 
-        raise AIClientError("Exceeded maximum Gemini tool-call rounds")
+        final_parts = await self._gemini_contents_call(system_prompt, contents, tools=None)
+        final_texts = [p["text"] for p in final_parts if "text" in p]
+        return "\n".join(final_texts).strip()
 
     async def _gemini_raw(
         self, system_prompt: str, history: Sequence[ChatMessage], tools: list[dict] | None
