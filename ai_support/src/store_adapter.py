@@ -539,14 +539,26 @@ class StoreAdapter:
                     {"user_id": 1, "username": 1, "name": 1, "balance": 1, "lang": 1, "created_at": 1, "ref_v2_earned": 1},
                 )
                 if u:
+                    uid = u.get("user_id")
+                    recent_deps = [
+                        {
+                            "pending_id": str(d.get("pending_id") or ""),
+                            "coin": str(d.get("coin") or ""),
+                            "amount_usd": d.get("unique_amount_usd") or d.get("base_amount_usd"),
+                            "status": str(d.get("status") or ""),
+                            "created_at": _format_ts(d.get("created_at"), d.get("_id")),
+                        }
+                        for d in db["pending_deposits"].find({"user_id": uid}).sort("_id", -1).limit(3)
+                    ]
                     customer_info = {
-                        "user_id": u.get("user_id"),
+                        "user_id": uid,
                         "username": u.get("username"),
                         "name": u.get("name"),
                         "balance_usd": u.get("balance"),
                         "lang": u.get("lang"),
                         "joined_at": _format_ts(u.get("created_at"), u.get("_id")),
                         "referral_earned_usd": u.get("ref_v2_earned"),
+                        "recent_pending_deposits": recent_deps,
                     }
 
             return {
