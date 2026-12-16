@@ -98,6 +98,10 @@ class SupportWorker:
                 self._handle_incoming_message,
                 events.NewMessage(incoming=True, func=lambda e: e.is_private),
             )
+            client.add_event_handler(
+                self._handle_outgoing_message,
+                events.NewMessage(outgoing=True, func=lambda e: e.is_private),
+            )
             logger.info("SupportWorker started as %s", self._account_label)
             return self._account_label
         except Exception:
@@ -208,6 +212,21 @@ class SupportWorker:
             raise RuntimeError("Support account is not connected")
         sent = await self._client.send_message(user_id, text)
         self._storage.add_message(user_id, "assistant", text, tg_msg_id=sent.id)
+
+    async def _handle_outgoing_message(self, event: events.NewMessage.Event) -> None:
+        """Record manual replies typed by the human owner in @LARA_V4 so AI stays in sync."""
+        if not self._running or event.message is None:
+            return
+        chat_id = event.chat_id
+        if not isinstance(chat_id, int) or chat_id <= 0 or chat_id == self._self_id:
+            return
+        text = (event.message.message or "").strip()
+        if not text:
+            return
+        existing = self._pending_tasks.get(chat_id)
+        if existing and not existing.done():
+            existing.cancel()
+        self._storage.add_message(chat_id, "assistant", text, tg_msg_id=event.message.id)
 
     async def _handle_incoming_message(self, event: events.NewMessage.Event) -> None:
         if not self._running or event.message is None:
