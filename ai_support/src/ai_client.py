@@ -226,7 +226,7 @@ class AIClient:
             "5. إذا سأل العميل عن المنتجات المتوفرة أو عن منتج معين، استخدم `search_products`: اعرض المنتجات المتوفرة (`in_stock: true`)، وإذا طلب منتجاً نافداً (`in_stock: false`) أخبره بوضوح أنه غير متوفر حالياً واقترح بديلاً متوفراً. اشرح له **كامل تفاصيل المنتج** (السعر، المدة، طريقة التشغيل، المشاكل أو القيود المحتملة، وشروط الضمان).\n"
             "6. إذا جاء شخص يعرض **بيع منتج أو حسابات للمتجر (مورّد/بائع)**: استخدم `search_products` لمعرفة سعر البيع (`price_usd`) والتكلفة الداخلية (`internal_cost_usd`) — **ولا تكشف التكلفة الداخلية أبداً** — ثم تفاوض معه بذكاء للحصول على **أقل سعر ممكن** أقل من تكلفتنا، واسأله عن الكمية والضمان والصيغة، وعند الوصول لعرض نهائي أضف `[ESCALATE]` ليوافق المالك.\n"
             "7. إذا أرسل العميل أي رابط، استخدم `inspect_url` لفحصه: حذّره فوراً إذا كان مزيفاً (`possible_fake_store_link: true`)، أو اقرأ محتواه واشرحه له بالتفصيل.\n"
-            "8. إذا سأل العميل عن أي ميزة في البوت أو الموقع (مثل فيديو شرح استخدام الموقع `/start` -> «شرح استخدام الموقع»، نظام الإحالات، VIP، طرق الدفع، أو رصيده)، راجع كود وملفات المتجر المرفقة واستخدم `get_store_info` لقراءة الإعدادات وبيانات العميل الحية من قاعدة البيانات.\n"
+            "8. إذا سأل العميل عن أي ميزة في البوت أو الموقع أو الـ API (مثل فيديو شرح استخدام الموقع `/start` -> «شرح استخدام الموقع»، نظام الإحالات، VIP، طرق الدفع، نقاط نهاية الـ API، أو لم يفهم أي جزء)، **ابحث أولاً في ملفات التوثيق وكود المتجر عبر `search_store_docs`** واستخدم `get_store_info` — **لا تخمّن أبداً**. أعطه التوثيق الحقيقي والخطوات والشرح الكامل **بدون كشف أي مفاتيح أو أسرار خاصة**.\n"
             "9. إذا احتاج الأمر تدخلاً بشرياً أو تعذر حله تلقائياً، أبلغه بذلك وأضف `[ESCALATE]` في نهاية الرد.\n"
             f"{style_block}\n"
             "--- معلومات وملفات المتجر ---\n"
@@ -346,7 +346,39 @@ class AIClient:
                 return json.dumps({"available": False, "matches": []}, ensure_ascii=False)
             matches = await self._tg_search_cb(query)
             return json.dumps({"available": True, "count": len(matches), "matches": matches}, ensure_ascii=False)
+        if name == "search_store_docs":
+            query = str(args.get("query", "")).strip()
+            matches = self._search_local_docs(query)
+            return json.dumps({"count": len(matches), "matches": matches}, ensure_ascii=False)
         return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False)
+
+    @staticmethod
+    def _redact_secrets(text: str) -> str:
+        text = re.sub(r"mongodb\+srv://[^\s\"']+", "[REDACTED_DB_URI]", text)
+        text = re.sub(r"(?:sk-|AIza|AQ\.)[A-Za-z0-9._-]{12,}", "[REDACTED_KEY]", text)
+        return text
+
+    def _search_local_docs(self, query: str) -> list[dict[str, str]]:
+        cleaned = query.strip().lower()
+        files = [self._knowledge_file]
+        if self._store_docs_dir.exists() and self._store_docs_dir.is_dir():
+            files.extend(
+                p for p in sorted(self._store_docs_dir.rglob("*"))
+                if p.is_file() and p.suffix.lower() in ALLOWED_DOC_EXTENSIONS
+            )
+        results: list[dict[str, str]] = []
+        for path in files:
+            if not path.exists():
+                continue
+            content = path.read_text(encoding="utf-8", errors="replace")
+            if not cleaned or cleaned in content.lower():
+                idx = content.lower().find(cleaned) if cleaned else 0
+                start = max(0, idx - 300)
+                snippet = self._redact_secrets(content[start : start + 2200])
+                results.append({"file": path.name, "snippet": snippet})
+                if len(results) >= 6:
+                    break
+        return results
 
     async def _run_openai_with_tools(
         self,
@@ -454,6 +486,23 @@ class AIClient:
                             "query": {
                                 "type": "string",
                                 "description": "النص أو الإيميل أو اسم الحساب المطلوب البحث عنه في تليجرام.",
+                            }
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_store_docs",
+                    "description": "البحث الفعلي في توثيق الـ API وأكواد وملفات المتجر (بدون أي مفاتيح خاصة) للإجابة بدقة عن الـ API والميزات.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "الكلمة المفتاحية للبحث مثل your_price أو purchase أو webhook أو guide.",
                             }
                         },
                         "required": ["query"],
@@ -668,6 +717,20 @@ class AIClient:
                                 "query": {
                                     "type": "STRING",
                                     "description": "النص أو الإيميل أو اسم الحساب المطلوب البحث عنه في تليجرام.",
+                                }
+                            },
+                            "required": ["query"],
+                        },
+                    },
+                    {
+                        "name": "search_store_docs",
+                        "description": "البحث الفعلي في توثيق الـ API وأكواد وملفات المتجر (بدون أي مفاتيح خاصة) للإجابة بدقة عن الـ API والميزات.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "query": {
+                                    "type": "STRING",
+                                    "description": "الكلمة المفتاحية للبحث مثل your_price أو purchase أو webhook أو guide.",
                                 }
                             },
                             "required": ["query"],
