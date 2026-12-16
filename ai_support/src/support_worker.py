@@ -337,6 +337,19 @@ class SupportWorker:
         if not history:
             return
 
+        # Keep only the current conversation session (break on >6h time gap)
+        session_history = [history[-1]]
+        for idx in range(len(history) - 2, -1, -1):
+            try:
+                t_next = datetime.fromisoformat(session_history[0].created_at.replace("Z", "+00:00"))
+                t_prev = datetime.fromisoformat(history[idx].created_at.replace("Z", "+00:00"))
+                if (t_next - t_prev) > timedelta(hours=6):
+                    break
+            except Exception:
+                pass
+            session_history.insert(0, history[idx])
+        history = session_history
+
         learned_style = self._storage.get_learned_style()
         complaint_time_iso = ""
         for msg in reversed(history):
