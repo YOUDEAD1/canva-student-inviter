@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -197,6 +198,8 @@ class AIClient:
         learned_style: str = "",
         customer_user_id: int | None = None,
         complaint_time_iso: str = "",
+        image_b64: str = "",
+        image_mime: str = "image/jpeg",
     ) -> AIReply:
         system_prompt = self._build_system_prompt(customer_name, learned_style)
         if complaint_time_iso:
@@ -207,6 +210,8 @@ class AIClient:
                 history,
                 customer_user_id=customer_user_id,
                 complaint_time_iso=complaint_time_iso,
+                image_b64=image_b64,
+                image_mime=image_mime,
             )
         elif self._provider == "gemini":
             raw = await self._run_gemini_with_tools(
@@ -214,6 +219,8 @@ class AIClient:
                 history,
                 customer_user_id=customer_user_id,
                 complaint_time_iso=complaint_time_iso,
+                image_b64=image_b64,
+                image_mime=image_mime,
             )
         else:
             raise AIClientError(f"Unsupported AI provider: {self._provider}")
@@ -258,6 +265,8 @@ class AIClient:
         history: Sequence[ChatMessage],
         customer_user_id: int | None = None,
         complaint_time_iso: str = "",
+        image_b64: str = "",
+        image_mime: str = "image/jpeg",
     ) -> str:
         tools = [
             {
@@ -330,9 +339,24 @@ class AIClient:
             },
         ]
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for item in history:
+        for idx, item in enumerate(history):
             role = "assistant" if item.role == "assistant" else "user"
-            messages.append({"role": role, "content": item.content})
+            is_last = idx == len(history) - 1
+            if is_last and role == "user" and image_b64:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": item.content},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{image_mime};base64,{image_b64}"},
+                            },
+                        ],
+                    }
+                )
+            else:
+                messages.append({"role": role, "content": item.content})
 
         for _ in range(3):
             msg = await self._openai_messages_call(messages, tools=tools)
@@ -367,9 +391,24 @@ class AIClient:
         self, system_prompt: str, history: Sequence[ChatMessage], tools: list[dict] | None
     ) -> dict[str, Any]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for item in history:
+        for idx, item in enumerate(history):
             role = "assistant" if item.role == "assistant" else "user"
-            messages.append({"role": role, "content": item.content})
+            is_last = idx == len(history) - 1
+            if is_last and role == "user" and image_b64:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": item.content},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{image_mime};base64,{image_b64}"},
+                            },
+                        ],
+                    }
+                )
+            else:
+                messages.append({"role": role, "content": item.content})
         return await self._openai_messages_call(messages, tools=tools)
 
     async def _openai_messages_call(
@@ -394,6 +433,9 @@ class AIClient:
             }
             try:
                 resp = await self._http.post(url, headers=headers, json=payload)
+                if resp.status_code in {500, 502, 503}:
+                    await asyncio.sleep(1.2)
+                    resp = await self._http.post(url, headers=headers, json=payload)
                 if resp.status_code in {429, 402} and attempt + 1 < len(self._api_keys):
                     last_exc = httpx.HTTPStatusError(
                         f"Status {resp.status_code}", request=resp.request, response=resp
@@ -416,6 +458,8 @@ class AIClient:
         history: Sequence[ChatMessage],
         customer_user_id: int | None = None,
         complaint_time_iso: str = "",
+        image_b64: str = "",
+        image_mime: str = "image/jpeg",
     ) -> str:
         tools = [
             {
@@ -480,9 +524,12 @@ class AIClient:
             }
         ]
         contents: list[dict[str, Any]] = []
-        for item in history:
+        for idx, item in enumerate(history):
             role = "model" if item.role == "assistant" else "user"
-            contents.append({"role": role, "parts": [{"text": item.content}]})
+            parts: list[dict[str, Any]] = [{"text": item.content}]
+            if idx == len(history) - 1 and role == "user" and image_b64:
+                parts.append({"inlineData": {"mimeType": image_mime, "data": image_b64}})
+            contents.append({"role": role, "parts": parts})
 
         for _ in range(3):
             parts = await self._gemini_contents_call(system_prompt, contents, tools=tools)
@@ -553,6 +600,9 @@ class AIClient:
             }
             try:
                 resp = await self._http.post(url, headers=headers, json=payload)
+                if resp.status_code in {500, 502, 503}:
+                    await asyncio.sleep(1.2)
+                    resp = await self._http.post(url, headers=headers, json=payload)
                 if resp.status_code in {429, 402} and attempt + 1 < len(self._api_keys):
                     last_exc = httpx.HTTPStatusError(
                         f"Status {resp.status_code}", request=resp.request, response=resp

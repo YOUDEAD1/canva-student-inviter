@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Optional
@@ -50,6 +51,7 @@ class SupportWorker:
         self._self_id: Optional[int] = None
         self._account_label: str = ""
         self._pending_tasks: dict[int, asyncio.Task[None]] = {}
+        self._pending_images: dict[int, tuple[str, str]] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._running = False
 
@@ -223,9 +225,18 @@ class SupportWorker:
         customer = self._storage.upsert_customer(user_id, username, full_name)
 
         text = (event.message.message or "").strip()
+        if event.message.photo:
+            try:
+                raw_bytes = await event.message.download_media(bytes)
+                if isinstance(raw_bytes, (bytes, bytearray)) and 0 < len(raw_bytes) <= 4 * 1024 * 1024:
+                    b64 = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+                    self._pending_images[user_id] = (b64, "image/jpeg")
+            except Exception as exc:
+                logger.warning("Failed to download incoming photo from %s: %s", user_id, exc)
+
         if not text:
             if event.message.media:
-                text = "[أرسل العميل مرفقاً/ملفاً بدون نص]"
+                text = "[أرسل العميل صورة/مرفقاً]"
             else:
                 return
 
@@ -281,6 +292,7 @@ class SupportWorker:
                 complaint_time_iso = msg.created_at
             else:
                 break
+        image_b64, image_mime = self._pending_images.pop(user_id, ("", "image/jpeg"))
         try:
             ai_reply = await self._ai.generate_reply(
                 customer.full_name,
@@ -288,6 +300,8 @@ class SupportWorker:
                 learned_style=learned_style,
                 customer_user_id=user_id,
                 complaint_time_iso=complaint_time_iso,
+                image_b64=image_b64,
+                image_mime=image_mime,
             )
         except AIClientError as exc:
             logger.error("AI generation failed for user %s: %s", user_id, exc)
