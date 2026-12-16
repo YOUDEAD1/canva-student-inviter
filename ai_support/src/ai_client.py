@@ -152,6 +152,7 @@ class AIClient:
         self._knowledge_cache = load_knowledge_base(knowledge_file, store_docs_dir)
         self._http = httpx.AsyncClient(timeout=timeout_seconds)
         self._tg_search_cb = None
+        self._force_escalate = False
 
     def set_telegram_search_callback(self, cb) -> None:
         self._tg_search_cb = cb
@@ -274,6 +275,7 @@ class AIClient:
             f"\n\n[MANDATORY LANGUAGE RULE: The customer is writing in {target_lang}. "
             f"You MUST write your ENTIRE response in {target_lang} ONLY, translating any Arabic store knowledge into {target_lang}.]"
         )
+        self._force_escalate = False
         if self._provider == "openai_compatible":
             raw = await self._run_openai_with_tools(
                 system_prompt,
@@ -298,6 +300,8 @@ class AIClient:
         parsed = parse_ai_response(raw)
         if not parsed.text:
             raise AIClientError("AI provider returned an empty reply")
+        if self._force_escalate and not parsed.escalated:
+            return AIReply(text=parsed.text, escalated=True)
         return parsed
 
     async def _execute_tool(
@@ -320,6 +324,8 @@ class AIClient:
             result = await self._store_adapter.lookup_transaction(
                 tx_query, claiming_user_id=customer_user_id
             )
+            if result.get("reserved_in_db") or result.get("impersonation_alert"):
+                self._force_escalate = True
             return json.dumps(result, ensure_ascii=False)
         if name == "search_products":
             query = str(args.get("query", "")).strip()
