@@ -52,6 +52,7 @@ class SupportWorker:
         self._account_label: str = ""
         self._pending_tasks: dict[int, asyncio.Task[None]] = {}
         self._pending_images: dict[int, tuple[str, str]] = {}
+        self._human_cooldown_until: dict[int, float] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._running = False
         self._ai.set_telegram_search_callback(self.search_telegram_messages)
@@ -266,12 +267,13 @@ class SupportWorker:
         self._storage.add_message(user_id, "assistant", text, tg_msg_id=sent.id)
 
     async def _handle_outgoing_message(self, event: events.NewMessage.Event) -> None:
-        """Record manual replies typed by the human owner in @LARA_V4 so AI stays in sync."""
+        """Record manual replies typed by the human owner and pause AI for 3 minutes."""
         if not self._running or event.message is None:
             return
         chat_id = event.chat_id
         if not isinstance(chat_id, int) or chat_id <= 0 or chat_id == self._self_id:
             return
+        self._human_cooldown_until[chat_id] = asyncio.get_running_loop().time() + 180.0
         text = (event.message.message or "").strip()
         if event.message.document:
             try:
@@ -380,6 +382,10 @@ class SupportWorker:
         self._storage.add_message(user_id, "user", text, tg_msg_id=event.message.id)
 
         if not self._storage.is_global_ai_enabled() or customer.paused:
+            return
+
+        cooldown_until = self._human_cooldown_until.get(user_id, 0.0)
+        if asyncio.get_running_loop().time() < cooldown_until:
             return
 
         existing = self._pending_tasks.get(user_id)
@@ -492,6 +498,9 @@ class SupportWorker:
             return
 
         try:
+            if getattr(ai_reply, "skip", False):
+                return
+
             if self._config.typing_delay_seconds > 0:
                 async with self._client.action(user_id, "typing"):
                     await asyncio.sleep(self._config.typing_delay_seconds)

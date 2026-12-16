@@ -13,6 +13,7 @@ from .storage import ChatMessage
 from .store_adapter import StoreAdapter
 
 ESCALATE_TAG = "[ESCALATE]"
+SKIP_TAG = "[SKIP]"
 ALLOWED_DOC_EXTENSIONS = {
     ".md", ".txt", ".json", ".py", ".js", ".ts", ".tsx", ".jsx", ".php", ".html", ".sql", ".yml", ".yaml"
 }
@@ -23,6 +24,7 @@ MAX_DOCS_CHARS = 180_000
 class AIReply:
     text: str
     escalated: bool
+    skip: bool = False
 
 
 class AIClientError(RuntimeError):
@@ -79,14 +81,16 @@ def redact_sensitive_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
 
 
 def parse_ai_response(raw_text: str, extra_secrets: Sequence[str] = ()) -> AIReply:
-    """Strip internal escalation marker and any leaked tool-call tags or secrets."""
+    """Strip internal escalation/skip markers and any leaked tool-call tags or secrets."""
     cleaned = re.sub(r"<call:[^>]+/>", "", raw_text, flags=re.DOTALL).strip()
     cleaned = re.sub(r"\*?\(جاري البحث[^)]*\)\*?", "", cleaned).strip()
+    if SKIP_TAG in cleaned:
+        return AIReply(text="", escalated=False, skip=True)
     escalated = ESCALATE_TAG in cleaned
     if escalated:
         cleaned = cleaned.replace(ESCALATE_TAG, "").strip()
     cleaned = redact_sensitive_text(cleaned, extra_secrets=extra_secrets)
-    return AIReply(text=cleaned, escalated=escalated)
+    return AIReply(text=cleaned, escalated=escalated, skip=False)
 
 
 def _extract_text_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
@@ -238,12 +242,13 @@ class AIClient:
             "1. اعتمد فقط على بيانات المتجر الحية من الأدوات (`search_products`, `lookup_order`, `lookup_transaction`, `inspect_url`) وملفات المتجر، ولا تخترع أي سعر أو منتج أو ضمان.\n"
             "2. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو طلب تعويضاً، استخدم `lookup_order` وقارن وقت أول رسالة شكوى (`complaint_time_iso`) مع وقت انتهاء الضمان (`warranty_expires_at` / `warranty_expired_at_complaint`). **إذا أرسل العميل صورة فيها خطأ من طرفه (مثل كتابة إيميل خاطئ مثل `@yahoo.com` بدلاً من `delivered_email` مثل `@yaho.pk`)، نبّهه فوراً وأرسل له الإيميل الصحيح وكلمة السر من `delivered_credentials` ليعدّله ويجرّب مرة أخرى.** وإذا انتهى الضمان أو كان بدون ضمان، وضّح له ذلك بلطف مع ذكر وقت الشراء ومدة الضمان.\n"
             "3. إذا أرسل العميل TXID / هاش معاملة (أو صورة إيصال فيها `Txid` / `Order ID`)، **استخدم `lookup_transaction` فوراً** لفحصه في قاعدة البيانات وعلى البلوكشين وحجزه في `ai_tx_claims` لمنع تكرار استخدامه. **لا تضف أي رصيد أبداً بنفسك**؛ إذا ظهر `invalid_or_not_found_txid: true` أخبر العميل أن الـ TXID غير صحيح أو غير موجود واطلب منه إرسال الـ TXID الصحيح كاملاً. إذا ظهر `impersonation_alert: true` ارفضه وحوّله للأدمن `[ESCALATE]`. وإذا كان الـ TXID صحيحاً ومؤكداً، انظر إلى `actual_recipient_wallet` (وليس `token_contract` أبداً)، واطلب من العميل **ID حسابه في الموقع (Website ID)** وحوّل الطلب للأدمن `[ESCALATE]`.\n"
-            "4. إذا كانت مشكلة العميل في تحويل **Binance ID / Binance Pay**، أخبره أن يضع الـ **Order ID** في عملية الدفع، وإذا انتهت مهلة عملية الدفع يعيد إنشاء عملية دفع جديدة ويضع فيها الـ **Order ID** ليتم شحن رصيده.\n"
+            "4. إذا كانت مشكلة العميل في تحويل **Binance ID / Binance Pay** أو أرسل رقماً طويلاً (15–22 رقماً مثل `471599864572403712`)، أخبريه أن يضع الـ **Order ID** في عملية الدفع، وإذا انتهت مهلة عملية الدفع يعيد إنشاء عملية دفع جديدة ويضع فيها الـ **Order ID** ليتم شحن رصيده.\n"
             "5. إذا سأل العميل عن المنتجات المتوفرة أو عن منتج معين، استخدمي `search_products`: اعرضي فقط المنتجات الظاهرة والمتوفرة (`in_stock: true`) وأرسلي له **رابط المنتج في الموقع (`product_url`)** مع شرح كامل التفاصيل (السعر، المدة، طريقة التشغيل، المشاكل أو القيود المحتملة، وشروط الضمان). **ممنوع إرسال أي منتج مخفي** (المنتجات المخفية لا تظهر في البحث فإذا سأل عنها قولي له إنه غير متوفر حالياً). وإذا كان المنتج منتهي الـ stock (`in_stock: false` أو `stock_count == 0`)، أخبريه بوضوح أن الـ stock منتهي / غير متوفر حالياً واقترحي بديلاً متوفراً.\n"
             "6. إذا جاء شخص يعرض **بيع منتج أو حسابات للمتجر (مورّد/بائع)**: استخدم `search_products` لمعرفة سعر البيع (`price_usd`) والتكلفة الداخلية (`internal_cost_usd`) — **ولا تكشف التكلفة الداخلية أبداً** — ثم تفاوض معه بذكاء للحصول على **أقل سعر ممكن** أقل من تكلفتنا، واسأله عن الكمية والضمان والصيغة، وعند الوصول لعرض نهائي أضف `[ESCALATE]` ليوافق المالك.\n"
             "7. إذا أرسل العميل أي رابط، استخدم `inspect_url` لفحصه: حذّره فوراً إذا كان مزيفاً (`possible_fake_store_link: true`)، أو اقرأ محتواه واشرحه له بالتفصيل.\n"
             "8. إذا سأل العميل عن أي ميزة في البوت أو الموقع أو الـ API (مثل فيديو شرح استخدام الموقع `/start` -> «شرح استخدام الموقع»، نظام الإحالات، VIP، طرق الدفع، نقاط نهاية الـ API، أو لم يفهم أي جزء)، **ابحث أولاً في ملفات التوثيق وكود المتجر عبر `search_store_docs`** واستخدم `get_store_info` — **لا تخمّن أبداً**. أعطه التوثيق الحقيقي والخطوات والشرح الكامل **بدون كشف أي مفاتيح أو أسرار خاصة**.\n"
-            "9. إذا احتاج الأمر تدخلاً بشرياً أو تعذر حله تلقائياً، أبلغه بذلك وأضف `[ESCALATE]` في نهاية الرد.\n"
+            "9. إذا انتهت المحادثة بالفعل وأرسل العميل فقط كلمة ختامية مثل `طيب` أو `شكراً` أو `ok` أو `thanks` ولا يحتاج لأي مساعدة أخرى، أرجعي الرمز `[SKIP]` فقط بدون إرسال رسالة زائدة.\n"
+            "10. إذا احتاج الأمر تدخلاً بشرياً أو تعذر حله تلقائياً، أبلغيه بذلك وأضيفي `[ESCALATE]` في نهاية الرد.\n"
             f"{style_block}\n"
             "--- معلومات وملفات المتجر ---\n"
             f"{kb}"
@@ -314,6 +319,8 @@ class AIClient:
             raise AIClientError(f"Unsupported AI provider: {self._provider}")
 
         parsed = parse_ai_response(raw, extra_secrets=self._api_keys)
+        if parsed.skip:
+            return parsed
         if not parsed.text:
             raise AIClientError("AI provider returned an empty reply")
         if self._force_escalate and not parsed.escalated:
