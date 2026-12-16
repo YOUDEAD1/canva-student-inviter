@@ -157,6 +157,140 @@ class StoreAdapter:
             error=f"Unsupported STORE_DB_MODE: {self._mode}",
         )
 
+    async def lookup_transaction(
+        self, tx_query: str, claiming_user_id: Optional[int] = None
+    ) -> dict[str, Any]:
+        cleaned = tx_query.strip()
+        if not cleaned:
+            return {"configured": self.is_configured, "found": False, "error": "Empty TXID"}
+        if self._mode != "mongodb":
+            return {
+                "configured": False,
+                "found": False,
+                "message": "فحص TXID متاح فقط عند الربط مع MongoDB.",
+            }
+        return await asyncio.to_thread(
+            self._lookup_transaction_sync, cleaned, claiming_user_id
+        )
+
+    def _lookup_transaction_sync(
+        self, tx_query: str, claiming_user_id: Optional[int]
+    ) -> dict[str, Any]:
+        try:
+            db = self._get_mongo_db()
+            matches: list[dict[str, Any]] = []
+            impersonation_alert = False
+
+            def _user_handle(uid: Any) -> str:
+                if uid is None:
+                    return ""
+                u = db["users"].find_one({"user_id": uid}, {"username": 1})
+                return f"@{u['username']}" if u and u.get("username") else ""
+
+            def _record(
+                source: str,
+                tx_id: str,
+                owner_uid: Any,
+                amount: Any,
+                coin: Any,
+                status: str,
+                ts: str,
+            ) -> None:
+                nonlocal impersonation_alert
+                mismatch = (
+                    claiming_user_id is not None
+                    and owner_uid is not None
+                    and int(owner_uid) != int(claiming_user_id)
+                )
+                if mismatch:
+                    impersonation_alert = True
+                matches.append(
+                    {
+                        "source": source,
+                        "tx_id": tx_id,
+                        "owner_user_id": owner_uid,
+                        "owner_username": _user_handle(owner_uid),
+                        "amount": str(amount or ""),
+                        "coin_or_method": str(coin or ""),
+                        "status": status,
+                        "timestamp": ts,
+                        "owner_mismatch_with_current_customer": mismatch,
+                    }
+                )
+
+            for doc in db["used_transactions"].find(
+                {"$or": [{"transaction_id": tx_query}, {"display_transaction_id": tx_query}]}
+            ).limit(5):
+                _record(
+                    "used_transactions",
+                    str(doc.get("display_transaction_id") or doc.get("transaction_id") or tx_query),
+                    doc.get("user_id"),
+                    doc.get("amount"),
+                    doc.get("method"),
+                    "credited/used",
+                    _format_ts(doc.get("created_at"), doc.get("_id")),
+                )
+
+            for doc in db["onchain_claims"].find({"tx": tx_query}).limit(5):
+                _record(
+                    "onchain_claims",
+                    str(doc.get("tx") or tx_query),
+                    doc.get("user_id"),
+                    doc.get("amount"),
+                    f"{doc.get('chain', '')} {doc.get('token', '')}".strip(),
+                    "completed" if doc.get("done") else "pending_claim",
+                    _format_ts(doc.get("at"), doc.get("_id")),
+                )
+
+            for doc in db["wrong_net_deposits"].find(
+                {"$or": [{"tx": tx_query}, {"tx_raw": tx_query}, {"pending_id": tx_query}]}
+            ).limit(5):
+                _record(
+                    "wrong_net_deposits",
+                    str(doc.get("tx") or doc.get("tx_raw") or tx_query),
+                    doc.get("user_id"),
+                    doc.get("amount"),
+                    f"sent={doc.get('chain','')} / want={doc.get('want','')}",
+                    str(doc.get("status") or "wrong_network"),
+                    _format_ts(doc.get("at"), doc.get("_id")),
+                )
+
+            for doc in db["wrong_amount_deposits"].find({"tx_id": tx_query}).limit(5):
+                _record(
+                    "wrong_amount_deposits",
+                    str(doc.get("tx_id") or tx_query),
+                    doc.get("user_id"),
+                    f"received={doc.get('received_amount','')} / expected={doc.get('expected_amount','')}",
+                    doc.get("coin"),
+                    str(doc.get("status") or "wrong_amount"),
+                    _format_ts(doc.get("timestamp"), doc.get("_id")),
+                )
+
+            for doc in db["pending_deposits"].find({"pending_id": tx_query}).limit(3):
+                _record(
+                    "pending_deposits",
+                    str(doc.get("pending_id") or tx_query),
+                    doc.get("user_id"),
+                    doc.get("unique_amount_usd") or doc.get("base_amount_usd"),
+                    doc.get("coin"),
+                    str(doc.get("status") or "pending"),
+                    _format_ts(doc.get("created_at"), doc.get("_id")),
+                )
+
+            return {
+                "configured": True,
+                "found": len(matches) > 0,
+                "claiming_user_id": claiming_user_id,
+                "impersonation_alert": impersonation_alert,
+                "matches": matches,
+            }
+        except Exception as exc:
+            return {
+                "configured": True,
+                "found": False,
+                "error": f"TXID lookup failed: {exc}",
+            }
+
     def _lookup_mongodb_sync(self, query: str) -> StoreLookupResult:
         try:
             db = self._get_mongo_db()

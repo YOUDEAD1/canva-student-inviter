@@ -87,9 +87,9 @@ class MongoWorkerRunner:
     async def _sync_once(self) -> None:
         cfg = await asyncio.to_thread(self._read_remote_config)
 
-        # 1. Sync AI keys (without disturbing conversation memory)
-        for key in cfg.get("ai_api_keys") or []:
-            self._ai.add_api_key(str(key))
+        # 1. Sync AI keys (supports adding and deleting keys without disturbing memory)
+        remote_keys = [str(k) for k in (cfg.get("ai_api_keys") or []) if str(k).strip()]
+        self._ai.sync_api_keys(self._config.ai_api_keys, remote_keys)
 
         # 2. Sync AI enabled state
         if "ai_enabled" in cfg:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Optional
 
 from telethon import TelegramClient, events
@@ -117,13 +118,22 @@ class SupportWorker:
         self._self_id = None
         self._account_label = ""
 
-    async def sync_account_history(self, analyze_style: bool = True) -> dict[str, int]:
-        """Read existing private dialogs/messages from the support account and learn support style."""
+    async def sync_account_history(
+        self,
+        analyze_style: bool = True,
+        reply_unanswered: bool = True,
+        max_backlog_days: int = 3,
+        max_backlog_replies: int = 10,
+        anti_spam_delay_seconds: float = 8.0,
+    ) -> dict[str, int]:
+        """Read existing private dialogs, learn support style, and reply once to recent (<= 3 days) unanswered chats."""
         if not self.is_connected or self._client is None:
             raise RuntimeError("Support account is not connected")
 
         dialogs_synced = 0
         messages_imported = 0
+        unanswered_recent: list[tuple[int, str]] = []
+        cutoff = datetime.now(timezone.utc) - timedelta(days=max_backlog_days)
 
         async for dialog in self._client.iter_dialogs(limit=self._config.sync_max_dialogs):
             entity = dialog.entity
@@ -133,7 +143,7 @@ class SupportWorker:
             full_name = " ".join(
                 part for part in (entity.first_name, entity.last_name) if part
             ).strip()
-            self._storage.upsert_customer(entity.id, entity.username or "", full_name)
+            customer = self._storage.upsert_customer(entity.id, entity.username or "", full_name)
             dialogs_synced += 1
 
             history_msgs = []
@@ -146,14 +156,22 @@ class SupportWorker:
                 if not text:
                     continue
                 role = "assistant" if msg.out else "user"
-                ts = msg.date.isoformat() if msg.date else None
-                history_msgs.append((msg.id, role, text, ts))
+                msg_dt = msg.date
+                if msg_dt is not None and msg_dt.tzinfo is None:
+                    msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+                ts = msg_dt.isoformat() if msg_dt else None
+                history_msgs.append((msg.id, role, text, ts, msg_dt))
 
-            for msg_id, role, text, ts in reversed(history_msgs):
+            for msg_id, role, text, ts, _ in reversed(history_msgs):
                 if self._storage.add_message(
                     entity.id, role, text, tg_msg_id=msg_id, created_at=ts
                 ):
                     messages_imported += 1
+
+            if history_msgs and not customer.paused:
+                _, last_role, last_text, _, last_dt = history_msgs[0]
+                if last_role == "user" and last_dt is not None and last_dt >= cutoff:
+                    unanswered_recent.append((entity.id, last_text))
 
         if analyze_style:
             examples = self._storage.get_recent_support_examples(limit=12)
@@ -165,9 +183,22 @@ class SupportWorker:
                 except AIClientError as exc:
                     logger.warning("Style analysis skipped due to AI error: %s", exc)
 
+        backlog_replied = 0
+        if reply_unanswered and self._storage.is_global_ai_enabled():
+            for uid, latest_text in unanswered_recent[:max_backlog_replies]:
+                if not self.is_connected:
+                    break
+                lock = self._user_locks.setdefault(uid, asyncio.Lock())
+                async with lock:
+                    await self._process_reply(uid, latest_text)
+                backlog_replied += 1
+                if backlog_replied < min(len(unanswered_recent), max_backlog_replies):
+                    await asyncio.sleep(anti_spam_delay_seconds)
+
         return {
             "dialogs_synced": dialogs_synced,
             "messages_imported": messages_imported,
+            "backlog_replied": backlog_replied,
         }
 
     async def send_manual_reply(self, user_id: int, text: str) -> None:
@@ -246,7 +277,10 @@ class SupportWorker:
         learned_style = self._storage.get_learned_style()
         try:
             ai_reply = await self._ai.generate_reply(
-                customer.full_name, history, learned_style=learned_style
+                customer.full_name,
+                history,
+                learned_style=learned_style,
+                customer_user_id=user_id,
             )
         except AIClientError as exc:
             logger.error("AI generation failed for user %s: %s", user_id, exc)

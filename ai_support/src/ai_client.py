@@ -122,6 +122,18 @@ class AIClient:
         self._api_keys.append(cleaned)
         return True
 
+    def sync_api_keys(self, base_keys: Sequence[str], extra_keys: Sequence[str]) -> None:
+        merged: list[str] = []
+        for source in (base_keys, extra_keys):
+            for k in source:
+                cleaned = str(k).strip()
+                if cleaned and cleaned not in merged:
+                    merged.append(cleaned)
+        if merged:
+            self._api_keys = merged
+            if self._key_index >= len(self._api_keys):
+                self._key_index = 0
+
     def remove_api_key(self, index_1_based: int) -> bool:
         idx = index_1_based - 1
         if idx < 0 or idx >= len(self._api_keys) or len(self._api_keys) <= 1:
@@ -149,8 +161,10 @@ class AIClient:
             "1. خاطب العميل بأسلوب لبق ومريح ومرتب، واشرح له الخطوات بوضوح وبنقاط منظمة عند الحاجة.\n"
             "2. اعتمد فقط على معلومات المتجر وملفاته المرفقة ونتائج أداة `lookup_order`، ولا تخترع أسعاراً أو تواريخ شراء أو حالة ضمان غير مؤكدة.\n"
             "3. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو هل المنتج بضمان أم بدون ضمان، استخدم أداة `lookup_order` أولاً.\n"
-            "4. إذا طلب العميل شرح ميزة أو طريقة إيداع أو طريقة تسجيل دخول، اشرح له كل الخطوات بالتفصيل وبأسلوب واضح من ملفات المتجر المرفقة.\n"
-            "5. إذا كانت قاعدة البيانات غير مربوطة أو السؤال خارج المعلومات المتاحة أو طلب العميل موظفاً بشرياً أو كانت هناك مشكلة دفع/استرجاع معقدة، "
+            "4. إذا أرسل العميل TXID / هاش معاملة أو واجه مشكلة إيداع، استخدم أداة `lookup_transaction` لجلب كل تفاصيل الـ TXID وتاريخه وصاحبه؛ إذا ظهر `impersonation_alert: true` (صاحب المعاملة حساب مختلف)، لا تؤكد له الشحن وأضف `[ESCALATE]` ليراجع الأدمن الاشتباه بالانتحال.\n"
+            "5. إذا كانت مشكلة العميل في تحويل **Binance ID / Binance Pay**، أخبره بوضوح أن يضع الـ **Order ID** في عملية الدفع، وإذا انتهت مهلة عملية الدفع يعيد إنشاء عملية دفع جديدة ويضع فيها الـ **Order ID** ليتم شحن رصيده.\n"
+            "6. إذا طلب العميل شرح ميزة أو طريقة إيداع أو طريقة تسجيل دخول، اشرح له كل الخطوات بالتفصيل وبأسلوب واضح من ملفات المتجر المرفقة.\n"
+            "7. إذا كانت قاعدة البيانات غير مربوطة أو السؤال خارج المعلومات المتاحة أو طلب العميل موظفاً بشرياً أو كانت هناك مشكلة دفع/استرجاع معقدة، "
             f"أبلغ العميل بأنك ستحوّل الطلب للدعم البشري وأضف في نهاية ردك الرمز {ESCALATE_TAG}.\n"
             f"{style_block}\n"
             "--- معلومات وملفات المتجر ---\n"
@@ -179,12 +193,17 @@ class AIClient:
         customer_name: str,
         history: Sequence[ChatMessage],
         learned_style: str = "",
+        customer_user_id: int | None = None,
     ) -> AIReply:
         system_prompt = self._build_system_prompt(customer_name, learned_style)
         if self._provider == "openai_compatible":
-            raw = await self._run_openai_with_tools(system_prompt, history)
+            raw = await self._run_openai_with_tools(
+                system_prompt, history, customer_user_id=customer_user_id
+            )
         elif self._provider == "gemini":
-            raw = await self._run_gemini_with_tools(system_prompt, history)
+            raw = await self._run_gemini_with_tools(
+                system_prompt, history, customer_user_id=customer_user_id
+            )
         else:
             raise AIClientError(f"Unsupported AI provider: {self._provider}")
 
@@ -193,15 +212,26 @@ class AIClient:
             raise AIClientError("AI provider returned an empty reply")
         return parsed
 
-    async def _execute_tool(self, name: str, args: dict[str, Any]) -> str:
+    async def _execute_tool(
+        self, name: str, args: dict[str, Any], customer_user_id: int | None = None
+    ) -> str:
         if name == "lookup_order":
             query = str(args.get("query", "")).strip()
             result = await self._store_adapter.lookup_orders(query)
             return json.dumps(result.to_prompt_dict(), ensure_ascii=False)
+        if name == "lookup_transaction":
+            tx_query = str(args.get("tx_id", "")).strip()
+            result = await self._store_adapter.lookup_transaction(
+                tx_query, claiming_user_id=customer_user_id
+            )
+            return json.dumps(result, ensure_ascii=False)
         return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False)
 
     async def _run_openai_with_tools(
-        self, system_prompt: str, history: Sequence[ChatMessage]
+        self,
+        system_prompt: str,
+        history: Sequence[ChatMessage],
+        customer_user_id: int | None = None,
     ) -> str:
         tools = [
             {
@@ -220,7 +250,24 @@ class AIClient:
                         "required": ["query"],
                     },
                 },
-            }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_transaction",
+                    "description": "فحص TXID أو هاش المعاملة أو pending_id لمعرفة تفاصيل التحويل ومدته وصاحبه وكشف انتحال الشخصية.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "tx_id": {
+                                "type": "string",
+                                "description": "رقم المعاملة TXID أو الهاش أو معرف الإيداع.",
+                            }
+                        },
+                        "required": ["tx_id"],
+                    },
+                },
+            },
         ]
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for item in history:
@@ -241,7 +288,9 @@ class AIClient:
                     fn_args = json.loads(fn.get("arguments") or "{}")
                 except json.JSONDecodeError:
                     fn_args = {}
-                tool_output = await self._execute_tool(fn_name, fn_args)
+                tool_output = await self._execute_tool(
+                    fn_name, fn_args, customer_user_id=customer_user_id
+                )
                 messages.append(
                     {
                         "role": "tool",
@@ -299,7 +348,10 @@ class AIClient:
         raise AIClientError(f"OpenAI-compatible request failed: {last_exc}") from last_exc
 
     async def _run_gemini_with_tools(
-        self, system_prompt: str, history: Sequence[ChatMessage]
+        self,
+        system_prompt: str,
+        history: Sequence[ChatMessage],
+        customer_user_id: int | None = None,
     ) -> str:
         tools = [
             {
@@ -317,7 +369,21 @@ class AIClient:
                             },
                             "required": ["query"],
                         },
-                    }
+                    },
+                    {
+                        "name": "lookup_transaction",
+                        "description": "فحص TXID أو هاش المعاملة أو pending_id لمعرفة تفاصيل التحويل ومدته وصاحبه وكشف انتحال الشخصية.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "tx_id": {
+                                    "type": "STRING",
+                                    "description": "رقم المعاملة TXID أو الهاش أو معرف الإيداع.",
+                                }
+                            },
+                            "required": ["tx_id"],
+                        },
+                    },
                 ]
             }
         ]
@@ -338,7 +404,9 @@ class AIClient:
             for call in fn_calls:
                 fn_name = call.get("name", "")
                 fn_args = call.get("args") or {}
-                tool_output = await self._execute_tool(fn_name, fn_args)
+                tool_output = await self._execute_tool(
+                    fn_name, fn_args, customer_user_id=customer_user_id
+                )
                 response_parts.append(
                     {
                         "functionResponse": {
