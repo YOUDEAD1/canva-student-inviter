@@ -9,6 +9,7 @@ COPY requirements-render.txt .
 RUN pip install --no-cache-dir -r requirements-render.txt
 
 COPY . .
+RUN sed -i 's/\r$//' /app/start_render.sh && chmod +x /app/start_render.sh
 
 EXPOSE 10000
-CMD ["sh", "-c", "exec gunicorn server:app --bind 0.0.0.0:${PORT:-10000} --workers 1 --threads 4 --timeout 60"]
+CMD ["/app/start_render.sh"]

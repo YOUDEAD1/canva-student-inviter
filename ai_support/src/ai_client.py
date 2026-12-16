@@ -1,0 +1,407 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import httpx
+
+from .storage import ChatMessage
+from .store_adapter import StoreAdapter
+
+ESCALATE_TAG = "[ESCALATE]"
+ALLOWED_DOC_EXTENSIONS = {
+    ".md", ".txt", ".json", ".py", ".js", ".ts", ".tsx", ".jsx", ".php", ".html", ".sql", ".yml", ".yaml"
+}
+MAX_DOCS_CHARS = 32_000
+
+
+@dataclass(frozen=True)
+class AIReply:
+    text: str
+    escalated: bool
+
+
+class AIClientError(RuntimeError):
+    """Raised when the AI provider returns an invalid or failed response."""
+
+
+def parse_ai_response(raw_text: str) -> AIReply:
+    """Strip internal escalation marker and detect if human handoff was requested."""
+    cleaned = raw_text.strip()
+    escalated = ESCALATE_TAG in cleaned
+    if escalated:
+        cleaned = cleaned.replace(ESCALATE_TAG, "").strip()
+    return AIReply(text=cleaned, escalated=escalated)
+
+
+def load_knowledge_base(knowledge_file: Path, store_docs_dir: Path | None = None) -> str:
+    """Load main store knowledge and any store docs/code files inside store_docs_dir."""
+    sections: list[str] = []
+    if knowledge_file.exists():
+        main_text = knowledge_file.read_text(encoding="utf-8", errors="replace").strip()
+        if main_text:
+            sections.append(f"### {knowledge_file.name}\n{main_text}")
+
+    total_chars = sum(len(s) for s in sections)
+    if store_docs_dir is not None and store_docs_dir.exists() and store_docs_dir.is_dir():
+        for file_path in sorted(store_docs_dir.rglob("*")):
+            if not file_path.is_file():
+                continue
+            if file_path.suffix.lower() not in ALLOWED_DOC_EXTENSIONS:
+                continue
+            if total_chars >= MAX_DOCS_CHARS:
+                break
+            content = file_path.read_text(encoding="utf-8", errors="replace").strip()
+            if not content:
+                continue
+            rel = file_path.relative_to(store_docs_dir)
+            remaining = MAX_DOCS_CHARS - total_chars
+            snippet = content[:remaining]
+            block = f"### ملف المتجر: {rel}\n{snippet}"
+            sections.append(block)
+            total_chars += len(block)
+
+    return "\n\n".join(sections)
+
+
+class AIClient:
+    """Async AI client with store docs loading, learned style context, and order-lookup tool calling."""
+
+    def __init__(
+        self,
+        provider: str,
+        base_url: str,
+        model: str,
+        knowledge_file: Path,
+        store_docs_dir: Path,
+        store_adapter: StoreAdapter,
+        api_key: str = "",
+        api_keys: Sequence[str] = (),
+        language: str = "ar",
+        timeout_seconds: float = 45.0,
+    ) -> None:
+        self._provider = provider
+        keys = [k.strip() for k in api_keys if k.strip()]
+        if api_key.strip() and api_key.strip() not in keys:
+            keys.insert(0, api_key.strip())
+        if not keys:
+            raise ValueError("At least one AI API key is required")
+        self._api_keys: list[str] = keys
+        self._key_index: int = 0
+        self._base_url = base_url.rstrip("/")
+        self._model = model
+        self._knowledge_file = knowledge_file
+        self._store_docs_dir = store_docs_dir
+        self._store_adapter = store_adapter
+        self._language = language
+        self._knowledge_cache = load_knowledge_base(knowledge_file, store_docs_dir)
+        self._http = httpx.AsyncClient(timeout=timeout_seconds)
+
+    def reload_knowledge(self) -> int:
+        self._knowledge_cache = load_knowledge_base(self._knowledge_file, self._store_docs_dir)
+        return len(self._knowledge_cache)
+
+    def get_api_keys(self) -> list[str]:
+        return list(self._api_keys)
+
+    def list_masked_keys(self) -> list[str]:
+        masked: list[str] = []
+        for k in self._api_keys:
+            if len(k) <= 10:
+                masked.append("*" * len(k))
+            else:
+                masked.append(f"{k[:6]}...{k[-4:]}")
+        return masked
+
+    def add_api_key(self, key: str) -> bool:
+        cleaned = key.strip()
+        if not cleaned or cleaned in self._api_keys:
+            return False
+        self._api_keys.append(cleaned)
+        return True
+
+    def remove_api_key(self, index_1_based: int) -> bool:
+        idx = index_1_based - 1
+        if idx < 0 or idx >= len(self._api_keys) or len(self._api_keys) <= 1:
+            return False
+        self._api_keys.pop(idx)
+        if self._key_index >= len(self._api_keys):
+            self._key_index = 0
+        return True
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+    def _build_system_prompt(self, customer_name: str, learned_style: str = "") -> str:
+        kb = self._knowledge_cache or "لا توجد معلومات إضافية مسجلة للمتجر حالياً."
+        style_block = (
+            f"\n--- أسلوب الدعم المعتاد المستخلص من رسائل الحساب السابقة ---\n{learned_style}\n"
+            if learned_style.strip()
+            else ""
+        )
+        return (
+            "أنت موظف دعم فني وخدمة عملاء رسمي لمتجر LARA STOCK على تليجرام.\n"
+            f"لغة الرد الأساسية: {self._language}.\n"
+            f"اسم العميل الحالي: {customer_name or 'عميلنا العزيز'}.\n"
+            "قواعد صارمة:\n"
+            "1. خاطب العميل بأسلوب لبق ومريح ومرتب، واشرح له الخطوات بوضوح وبنقاط منظمة عند الحاجة.\n"
+            "2. اعتمد فقط على معلومات المتجر وملفاته المرفقة ونتائج أداة `lookup_order`، ولا تخترع أسعاراً أو تواريخ شراء أو حالة ضمان غير مؤكدة.\n"
+            "3. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو هل المنتج بضمان أم بدون ضمان، استخدم أداة `lookup_order` أولاً.\n"
+            "4. إذا طلب العميل شرح ميزة أو طريقة إيداع أو طريقة تسجيل دخول، اشرح له كل الخطوات بالتفصيل وبأسلوب واضح من ملفات المتجر المرفقة.\n"
+            "5. إذا كانت قاعدة البيانات غير مربوطة أو السؤال خارج المعلومات المتاحة أو طلب العميل موظفاً بشرياً أو كانت هناك مشكلة دفع/استرجاع معقدة، "
+            f"أبلغ العميل بأنك ستحوّل الطلب للدعم البشري وأضف في نهاية ردك الرمز {ESCALATE_TAG}.\n"
+            f"{style_block}\n"
+            "--- معلومات وملفات المتجر ---\n"
+            f"{kb}"
+        )
+
+    async def summarize_support_style(self, examples: Sequence[tuple[str, str]]) -> str:
+        """Analyze past customer-support pairs from the account and extract handling guidelines."""
+        if not examples:
+            return ""
+        formatted = "\n".join(
+            f"- عميل: {u[:300]}\n  الدعم: {a[:400]}" for u, a in examples
+        )
+        prompt = (
+            "هذه أمثلة من محادثات الدعم الفني السابقة في الحساب.\n"
+            "لخّص في نقاط مختصرة (5 إلى 8 نقاط): أسلوب الترحيب، نبرة الكلام، وطريقة التعامل مع مشاكل العملاء المتكررة.\n\n"
+            f"{formatted}"
+        )
+        history = [ChatMessage(role="user", content=prompt, created_at="")]
+        if self._provider == "openai_compatible":
+            return (await self._openai_raw("أنت محلل أسلوب خدمة عملاء.", history, tools=None))["content"]
+        return (await self._gemini_raw("أنت محلل أسلوب خدمة عملاء.", history, tools=None))["text"]
+
+    async def generate_reply(
+        self,
+        customer_name: str,
+        history: Sequence[ChatMessage],
+        learned_style: str = "",
+    ) -> AIReply:
+        system_prompt = self._build_system_prompt(customer_name, learned_style)
+        if self._provider == "openai_compatible":
+            raw = await self._run_openai_with_tools(system_prompt, history)
+        elif self._provider == "gemini":
+            raw = await self._run_gemini_with_tools(system_prompt, history)
+        else:
+            raise AIClientError(f"Unsupported AI provider: {self._provider}")
+
+        parsed = parse_ai_response(raw)
+        if not parsed.text:
+            raise AIClientError("AI provider returned an empty reply")
+        return parsed
+
+    async def _execute_tool(self, name: str, args: dict[str, Any]) -> str:
+        if name == "lookup_order":
+            query = str(args.get("query", "")).strip()
+            result = await self._store_adapter.lookup_orders(query)
+            return json.dumps(result.to_prompt_dict(), ensure_ascii=False)
+        return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False)
+
+    async def _run_openai_with_tools(
+        self, system_prompt: str, history: Sequence[ChatMessage]
+    ) -> str:
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_order",
+                    "description": "البحث في قاعدة بيانات المتجر عن طلبات العميل وتاريخ الشراء والمنتج وحالة الضمان.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "رقم الطلب أو البريد الإلكتروني أو معرف العميل أو اسم المستخدم.",
+                            }
+                        },
+                        "required": ["query"],
+                    },
+                },
+            }
+        ]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for item in history:
+            role = "assistant" if item.role == "assistant" else "user"
+            messages.append({"role": role, "content": item.content})
+
+        for _ in range(3):
+            msg = await self._openai_messages_call(messages, tools=tools)
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                return str(msg.get("content") or "")
+
+            messages.append(msg)
+            for tc in tool_calls:
+                fn = tc.get("function", {})
+                fn_name = fn.get("name", "")
+                try:
+                    fn_args = json.loads(fn.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    fn_args = {}
+                tool_output = await self._execute_tool(fn_name, fn_args)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", ""),
+                        "content": tool_output,
+                    }
+                )
+        raise AIClientError("Exceeded maximum tool-call rounds")
+
+    async def _openai_raw(
+        self, system_prompt: str, history: Sequence[ChatMessage], tools: list[dict] | None
+    ) -> dict[str, Any]:
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for item in history:
+            role = "assistant" if item.role == "assistant" else "user"
+            messages.append({"role": role, "content": item.content})
+        return await self._openai_messages_call(messages, tools=tools)
+
+    async def _openai_messages_call(
+        self, messages: list[dict[str, Any]], tools: list[dict] | None
+    ) -> dict[str, Any]:
+        url = f"{self._base_url}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,
+            "temperature": 0.4,
+        }
+        if tools:
+            payload["tools"] = tools
+
+        last_exc: Exception | None = None
+        for attempt in range(len(self._api_keys)):
+            idx = (self._key_index + attempt) % len(self._api_keys)
+            key = self._api_keys[idx]
+            headers = {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            }
+            try:
+                resp = await self._http.post(url, headers=headers, json=payload)
+                if resp.status_code in {429, 402} and attempt + 1 < len(self._api_keys):
+                    last_exc = httpx.HTTPStatusError(
+                        f"Status {resp.status_code}", request=resp.request, response=resp
+                    )
+                    continue
+                resp.raise_for_status()
+                self._key_index = idx
+                data = resp.json()
+                return data["choices"][0]["message"]
+            except (httpx.HTTPError, KeyError, IndexError, TypeError) as exc:
+                last_exc = exc
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {429, 402}:
+                    continue
+                break
+        raise AIClientError(f"OpenAI-compatible request failed: {last_exc}") from last_exc
+
+    async def _run_gemini_with_tools(
+        self, system_prompt: str, history: Sequence[ChatMessage]
+    ) -> str:
+        tools = [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "lookup_order",
+                        "description": "البحث في قاعدة بيانات المتجر عن طلبات العميل وتاريخ الشراء والمنتج وحالة الضمان.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "query": {
+                                    "type": "STRING",
+                                    "description": "رقم الطلب أو البريد الإلكتروني أو معرف العميل أو اسم المستخدم.",
+                                }
+                            },
+                            "required": ["query"],
+                        },
+                    }
+                ]
+            }
+        ]
+        contents: list[dict[str, Any]] = []
+        for item in history:
+            role = "model" if item.role == "assistant" else "user"
+            contents.append({"role": role, "parts": [{"text": item.content}]})
+
+        for _ in range(3):
+            parts = await self._gemini_contents_call(system_prompt, contents, tools=tools)
+            fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+            if not fn_calls:
+                texts = [p["text"] for p in parts if "text" in p]
+                return "\n".join(texts).strip()
+
+            contents.append({"role": "model", "parts": parts})
+            response_parts = []
+            for call in fn_calls:
+                fn_name = call.get("name", "")
+                fn_args = call.get("args") or {}
+                tool_output = await self._execute_tool(fn_name, fn_args)
+                response_parts.append(
+                    {
+                        "functionResponse": {
+                            "name": fn_name,
+                            "response": json.loads(tool_output),
+                        }
+                    }
+                )
+            contents.append({"role": "user", "parts": response_parts})
+
+        raise AIClientError("Exceeded maximum Gemini tool-call rounds")
+
+    async def _gemini_raw(
+        self, system_prompt: str, history: Sequence[ChatMessage], tools: list[dict] | None
+    ) -> dict[str, str]:
+        contents = [
+            {"role": "model" if item.role == "assistant" else "user", "parts": [{"text": item.content}]}
+            for item in history
+        ]
+        parts = await self._gemini_contents_call(system_prompt, contents, tools=tools)
+        texts = [p["text"] for p in parts if "text" in p]
+        return {"text": "\n".join(texts).strip()}
+
+    async def _gemini_contents_call(
+        self,
+        system_prompt: str,
+        contents: list[dict[str, Any]],
+        tools: list[dict] | None,
+    ) -> list[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": {"temperature": 0.4},
+        }
+        if tools:
+            payload["tools"] = tools
+
+        last_exc: Exception | None = None
+        for attempt in range(len(self._api_keys)):
+            idx = (self._key_index + attempt) % len(self._api_keys)
+            key = self._api_keys[idx]
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{self._model}:generateContent"
+            )
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": key,
+            }
+            try:
+                resp = await self._http.post(url, headers=headers, json=payload)
+                if resp.status_code in {429, 402} and attempt + 1 < len(self._api_keys):
+                    last_exc = httpx.HTTPStatusError(
+                        f"Status {resp.status_code}", request=resp.request, response=resp
+                    )
+                    continue
+                resp.raise_for_status()
+                self._key_index = idx
+                data = resp.json()
+                return data["candidates"][0]["content"]["parts"]
+            except (httpx.HTTPError, KeyError, IndexError, TypeError) as exc:
+                last_exc = exc
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {429, 402}:
+                    continue
+                break
+        raise AIClientError(f"Gemini request failed: {last_exc}") from last_exc

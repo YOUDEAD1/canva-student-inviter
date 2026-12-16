@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Awaitable, Callable, Optional
+
+from telethon import TelegramClient, events
+from telethon.errors import (
+    AuthKeyUnregisteredError,
+    FloodWaitError,
+    SessionExpiredError,
+    SessionRevokedError,
+)
+from telethon.sessions import StringSession
+from telethon.tl.types import User
+
+from .ai_client import AIClient, AIClientError
+from .config import AppConfig
+from .storage import CustomerState, SupportStorage
+
+logger = logging.getLogger(__name__)
+
+NotifyCallback = Callable[[str], Awaitable[None]]
+EscalateCallback = Callable[[CustomerState, str, str], Awaitable[None]]
+
+
+class SessionInvalidError(RuntimeError):
+    """Raised when the provided Telethon session is not authorized."""
+
+
+class SupportWorker:
+    """Runs the dedicated Telegram user account that reads customer DMs, syncs history, and replies with AI."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        storage: SupportStorage,
+        ai_client: AIClient,
+        on_notify_admin: NotifyCallback,
+        on_escalate: EscalateCallback,
+    ) -> None:
+        self._config = config
+        self._storage = storage
+        self._ai = ai_client
+        self._on_notify_admin = on_notify_admin
+        self._on_escalate = on_escalate
+
+        self._client: Optional[TelegramClient] = None
+        self._self_id: Optional[int] = None
+        self._account_label: str = ""
+        self._pending_tasks: dict[int, asyncio.Task[None]] = {}
+        self._user_locks: dict[int, asyncio.Lock] = {}
+        self._running = False
+
+    @property
+    def is_connected(self) -> bool:
+        return bool(self._running and self._client is not None and self._client.is_connected())
+
+    @property
+    def account_label(self) -> str:
+        return self._account_label
+
+    async def start(self, session_string: str) -> str:
+        """Connect with the given StringSession, verify authorization, and start listening."""
+        await self.stop()
+
+        cleaned = session_string.strip()
+        if not cleaned:
+            raise SessionInvalidError("Empty session string")
+
+        client = TelegramClient(
+            StringSession(cleaned),
+            self._config.tg_api_id,
+            self._config.tg_api_hash,
+        )
+        await client.connect()
+        try:
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                raise SessionInvalidError("Session is not authorized or has expired")
+
+            me = await client.get_me()
+            if not isinstance(me, User):
+                await client.disconnect()
+                raise SessionInvalidError("Session does not belong to a Telegram user account")
+
+            self._self_id = me.id
+            full_name = " ".join(part for part in (me.first_name, me.last_name) if part).strip()
+            username = f"@{me.username}" if me.username else "no-username"
+            self._account_label = f"{full_name} ({username}, id={me.id})"
+            self._client = client
+            self._running = True
+
+            client.add_event_handler(
+                self._handle_incoming_message,
+                events.NewMessage(incoming=True, func=lambda e: e.is_private),
+            )
+            logger.info("SupportWorker started as %s", self._account_label)
+            return self._account_label
+        except Exception:
+            if client.is_connected():
+                await client.disconnect()
+            raise
+
+    async def stop(self) -> None:
+        self._running = False
+        for task in list(self._pending_tasks.values()):
+            task.cancel()
+        self._pending_tasks.clear()
+
+        if self._client is not None:
+            try:
+                await self._client.disconnect()
+            except Exception as exc:
+                logger.warning("Error disconnecting support client: %s", exc)
+            self._client = None
+        self._self_id = None
+        self._account_label = ""
+
+    async def sync_account_history(self, analyze_style: bool = True) -> dict[str, int]:
+        """Read existing private dialogs/messages from the support account and learn support style."""
+        if not self.is_connected or self._client is None:
+            raise RuntimeError("Support account is not connected")
+
+        dialogs_synced = 0
+        messages_imported = 0
+
+        async for dialog in self._client.iter_dialogs(limit=self._config.sync_max_dialogs):
+            entity = dialog.entity
+            if not isinstance(entity, User) or entity.bot or entity.id == self._self_id:
+                continue
+
+            full_name = " ".join(
+                part for part in (entity.first_name, entity.last_name) if part
+            ).strip()
+            self._storage.upsert_customer(entity.id, entity.username or "", full_name)
+            dialogs_synced += 1
+
+            history_msgs = []
+            async for msg in self._client.iter_messages(
+                entity, limit=self._config.sync_messages_per_dialog
+            ):
+                if msg is None:
+                    continue
+                text = (msg.message or "").strip()
+                if not text:
+                    continue
+                role = "assistant" if msg.out else "user"
+                ts = msg.date.isoformat() if msg.date else None
+                history_msgs.append((msg.id, role, text, ts))
+
+            for msg_id, role, text, ts in reversed(history_msgs):
+                if self._storage.add_message(
+                    entity.id, role, text, tg_msg_id=msg_id, created_at=ts
+                ):
+                    messages_imported += 1
+
+        if analyze_style:
+            examples = self._storage.get_recent_support_examples(limit=12)
+            if examples:
+                try:
+                    style_summary = await self._ai.summarize_support_style(examples)
+                    if style_summary:
+                        self._storage.set_learned_style(style_summary)
+                except AIClientError as exc:
+                    logger.warning("Style analysis skipped due to AI error: %s", exc)
+
+        return {
+            "dialogs_synced": dialogs_synced,
+            "messages_imported": messages_imported,
+        }
+
+    async def send_manual_reply(self, user_id: int, text: str) -> None:
+        if not self.is_connected or self._client is None:
+            raise RuntimeError("Support account is not connected")
+        sent = await self._client.send_message(user_id, text)
+        self._storage.add_message(user_id, "assistant", text, tg_msg_id=sent.id)
+
+    async def _handle_incoming_message(self, event: events.NewMessage.Event) -> None:
+        if not self._running or event.message is None:
+            return
+
+        sender = await event.get_sender()
+        if not isinstance(sender, User):
+            return
+        if sender.bot or sender.id == self._self_id:
+            return
+
+        user_id = sender.id
+        username = sender.username or ""
+        full_name = " ".join(part for part in (sender.first_name, sender.last_name) if part).strip()
+        customer = self._storage.upsert_customer(user_id, username, full_name)
+
+        text = (event.message.message or "").strip()
+        if not text:
+            if event.message.media:
+                text = "[أرسل العميل مرفقاً/ملفاً بدون نص]"
+            else:
+                return
+
+        self._storage.add_message(user_id, "user", text, tg_msg_id=event.message.id)
+
+        if not self._storage.is_global_ai_enabled() or customer.paused:
+            return
+
+        existing = self._pending_tasks.get(user_id)
+        if existing and not existing.done():
+            existing.cancel()
+
+        task = asyncio.create_task(self._debounced_reply(user_id, text))
+        self._pending_tasks[user_id] = task
+
+    async def _debounced_reply(self, user_id: int, latest_text: str) -> None:
+        try:
+            if self._config.debounce_seconds > 0:
+                await asyncio.sleep(self._config.debounce_seconds)
+
+            lock = self._user_locks.setdefault(user_id, asyncio.Lock())
+            async with lock:
+                await self._process_reply(user_id, latest_text)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.exception("Unexpected error in debounced reply for user %s: %s", user_id, exc)
+        finally:
+            current = self._pending_tasks.get(user_id)
+            if current is asyncio.current_task():
+                self._pending_tasks.pop(user_id, None)
+
+    async def _process_reply(self, user_id: int, latest_text: str) -> None:
+        if not self.is_connected or self._client is None:
+            return
+        if not self._storage.is_global_ai_enabled():
+            return
+
+        customer = self._storage.get_customer(user_id)
+        if customer is None or customer.paused:
+            return
+
+        history = self._storage.get_recent_messages(
+            user_id, self._config.max_history_messages
+        )
+        if not history:
+            return
+
+        learned_style = self._storage.get_learned_style()
+        try:
+            ai_reply = await self._ai.generate_reply(
+                customer.full_name, history, learned_style=learned_style
+            )
+        except AIClientError as exc:
+            logger.error("AI generation failed for user %s: %s", user_id, exc)
+            await self._on_notify_admin(
+                f"⚠️ تعذر توليد رد الذكاء الاصطناعي للعميل `{user_id}`:\n`{exc}`"
+            )
+            return
+
+        if not self.is_connected or self._client is None:
+            return
+
+        try:
+            if self._config.typing_delay_seconds > 0:
+                async with self._client.action(user_id, "typing"):
+                    await asyncio.sleep(self._config.typing_delay_seconds)
+
+            sent = await self._client.send_message(user_id, ai_reply.text)
+            self._storage.add_message(
+                user_id, "assistant", ai_reply.text, tg_msg_id=sent.id
+            )
+
+            if ai_reply.escalated:
+                self._storage.set_customer_paused(user_id, paused=True, escalated=True)
+                updated = self._storage.get_customer(user_id) or customer
+                await self._on_escalate(updated, latest_text, ai_reply.text)
+
+        except FloodWaitError as exc:
+            logger.warning("FloodWait %ss while replying to %s", exc.seconds, user_id)
+            await self._on_notify_admin(
+                f"⏳ تيليجرام فرض انتظار مؤقت ({exc.seconds} ثانية) على حساب الدعم الفني."
+            )
+        except (AuthKeyUnregisteredError, SessionExpiredError, SessionRevokedError) as exc:
+            logger.error("Support session became invalid: %s", exc)
+            await self.stop()
+            await self._on_notify_admin(
+                "🚨 انتهت صلاحية سيشن حساب الدعم الفني أو تم تسجيل الخروج!\n"
+                "استخدم `/set_session` أو `/login` لإعادة ربط الحساب."
+            )

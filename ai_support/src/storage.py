@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from cryptography.fernet import Fernet, InvalidToken
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    role: str
+    content: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class CustomerState:
+    user_id: int
+    username: str
+    full_name: str
+    paused: bool
+    escalated: bool
+    last_seen: str
+
+
+class SupportStorage:
+    """SQLite persistence for support sessions, customer state, learned style, and message history."""
+
+    def __init__(self, db_path: Path, encryption_key: str = "") -> None:
+        self._db_path = db_path
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fernet: Optional[Fernet] = (
+            Fernet(encryption_key.encode("utf-8")) if encryption_key else None
+        )
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS kv_store (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS customers (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL DEFAULT '',
+                    full_name TEXT NOT NULL DEFAULT '',
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    escalated INTEGER NOT NULL DEFAULT 0,
+                    last_seen TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    tg_msg_id INTEGER,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_user_id_id
+                    ON messages (user_id, id DESC);
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_user_tg_msg
+                    ON messages (user_id, tg_msg_id)
+                    WHERE tg_msg_id IS NOT NULL;
+                """
+            )
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @staticmethod
+    def _now_iso() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    def _encrypt(self, plaintext: str) -> str:
+        if not self._fernet:
+            return plaintext
+        return self._fernet.encrypt(plaintext.encode("utf-8")).decode("utf-8")
+
+    def _decrypt(self, stored: str) -> str:
+        if not self._fernet:
+            return stored
+        try:
+            return self._fernet.decrypt(stored.encode("utf-8")).decode("utf-8")
+        except InvalidToken as exc:
+            raise ValueError(
+                "Stored session cannot be decrypted with current SESSION_ENCRYPTION_KEY"
+            ) from exc
+
+    def save_support_session(self, session_string: str) -> None:
+        encoded = self._encrypt(session_string.strip())
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('support_session', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (encoded,),
+            )
+
+    def get_support_session(self) -> str:
+        row = self._conn.execute(
+            "SELECT value FROM kv_store WHERE key = 'support_session'"
+        ).fetchone()
+        if not row:
+            return ""
+        return self._decrypt(row["value"])
+
+    def clear_support_session(self) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM kv_store WHERE key = 'support_session'")
+
+    def save_ai_api_keys(self, keys: list[str]) -> None:
+        cleaned = [k.strip() for k in keys if k.strip()]
+        encoded = self._encrypt(",".join(cleaned))
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('ai_api_keys', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (encoded,),
+            )
+
+    def get_ai_api_keys(self) -> list[str]:
+        row = self._conn.execute(
+            "SELECT value FROM kv_store WHERE key = 'ai_api_keys'"
+        ).fetchone()
+        if not row or not row["value"]:
+            return []
+        decrypted = self._decrypt(row["value"])
+        return [k.strip() for k in decrypted.split(",") if k.strip()]
+
+    def set_learned_style(self, summary: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('learned_style', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (summary.strip(),),
+            )
+
+    def get_learned_style(self) -> str:
+        row = self._conn.execute(
+            "SELECT value FROM kv_store WHERE key = 'learned_style'"
+        ).fetchone()
+        return row["value"] if row else ""
+
+    def set_global_ai_enabled(self, enabled: bool) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('ai_enabled', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                ("1" if enabled else "0",),
+            )
+
+    def is_global_ai_enabled(self) -> bool:
+        row = self._conn.execute(
+            "SELECT value FROM kv_store WHERE key = 'ai_enabled'"
+        ).fetchone()
+        if not row:
+            return True
+        return row["value"] == "1"
+
+    def upsert_customer(self, user_id: int, username: str, full_name: str) -> CustomerState:
+        now = self._now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO customers (user_id, username, full_name, paused, escalated, last_seen)
+                VALUES (?, ?, ?, 0, 0, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = excluded.username,
+                    full_name = excluded.full_name,
+                    last_seen = excluded.last_seen
+                """,
+                (user_id, username, full_name, now),
+            )
+        state = self.get_customer(user_id)
+        assert state is not None
+        return state
+
+    def get_customer(self, user_id: int) -> Optional[CustomerState]:
+        row = self._conn.execute(
+            "SELECT user_id, username, full_name, paused, escalated, last_seen FROM customers WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return CustomerState(
+            user_id=row["user_id"],
+            username=row["username"],
+            full_name=row["full_name"],
+            paused=bool(row["paused"]),
+            escalated=bool(row["escalated"]),
+            last_seen=row["last_seen"],
+        )
+
+    def set_customer_paused(self, user_id: int, paused: bool, escalated: Optional[bool] = None) -> None:
+        with self._conn:
+            if escalated is None:
+                self._conn.execute(
+                    "UPDATE customers SET paused = ? WHERE user_id = ?",
+                    (1 if paused else 0, user_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE customers SET paused = ?, escalated = ? WHERE user_id = ?",
+                    (1 if paused else 0, 1 if escalated else 0, user_id),
+                )
+
+    def add_message(
+        self,
+        user_id: int,
+        role: str,
+        content: str,
+        tg_msg_id: Optional[int] = None,
+        created_at: Optional[str] = None,
+    ) -> bool:
+        """Insert a message, ignoring duplicates if tg_msg_id already exists. Returns True if inserted."""
+        ts = created_at or self._now_iso()
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO messages (user_id, tg_msg_id, role, content, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_id, tg_msg_id, role, content, ts),
+            )
+            return cur.rowcount > 0
+
+    def get_recent_messages(self, user_id: int, limit: int) -> list[ChatMessage]:
+        rows = self._conn.execute(
+            """
+            SELECT role, content, created_at
+            FROM messages
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+        return [
+            ChatMessage(role=row["role"], content=row["content"], created_at=row["created_at"])
+            for row in reversed(rows)
+        ]
+
+    def get_recent_support_examples(self, limit: int = 12) -> list[tuple[str, str]]:
+        """Return recent (customer_text, support_reply) pairs for style reference."""
+        rows = self._conn.execute(
+            """
+            SELECT m1.content AS user_msg, m2.content AS assistant_msg
+            FROM messages m2
+            JOIN messages m1
+              ON m1.user_id = m2.user_id
+             AND m1.id = (
+                 SELECT MAX(id) FROM messages
+                 WHERE user_id = m2.user_id AND id < m2.id AND role = 'user'
+             )
+            WHERE m2.role = 'assistant'
+            ORDER BY m2.id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [(row["user_msg"], row["assistant_msg"]) for row in reversed(rows)]
+
+    def list_escalated_customers(self, limit: int = 20) -> list[CustomerState]:
+        rows = self._conn.execute(
+            """
+            SELECT user_id, username, full_name, paused, escalated, last_seen
+            FROM customers
+            WHERE escalated = 1 OR paused = 1
+            ORDER BY last_seen DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            CustomerState(
+                user_id=row["user_id"],
+                username=row["username"],
+                full_name=row["full_name"],
+                paused=bool(row["paused"]),
+                escalated=bool(row["escalated"]),
+                last_seen=row["last_seen"],
+            )
+            for row in rows
+        ]
+
+    def get_stats(self) -> dict[str, int]:
+        customers_count = self._conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+        messages_count = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        paused_count = self._conn.execute(
+            "SELECT COUNT(*) FROM customers WHERE paused = 1"
+        ).fetchone()[0]
+        return {
+            "customers": customers_count,
+            "messages": messages_count,
+            "paused_or_escalated": paused_count,
+        }
