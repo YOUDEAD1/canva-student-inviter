@@ -54,6 +54,7 @@ class SupportWorker:
         self._pending_images: dict[int, tuple[str, str]] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._running = False
+        self._ai.set_telegram_search_callback(self.search_telegram_messages)
 
     @property
     def is_connected(self) -> bool:
@@ -206,6 +207,38 @@ class SupportWorker:
             "messages_imported": messages_imported,
             "backlog_replied": backlog_replied,
         }
+
+    async def search_telegram_messages(self, query: str, limit: int = 10) -> list[dict]:
+        """Search globally across all 1000+ Telegram dialogs on the connected support account."""
+        if not self.is_connected or self._client is None:
+            return []
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        results: list[dict] = []
+        async for msg in self._client.iter_messages(None, search=cleaned, limit=limit):
+            if msg is None:
+                continue
+            chat = await msg.get_chat()
+            chat_id = getattr(chat, "id", msg.chat_id)
+            username = getattr(chat, "username", "") or ""
+            title = (
+                getattr(chat, "title", None)
+                or " ".join(
+                    p for p in (getattr(chat, "first_name", ""), getattr(chat, "last_name", "")) if p
+                ).strip()
+            )
+            results.append(
+                {
+                    "chat_id": chat_id,
+                    "username": f"@{username}" if username else "",
+                    "name": title,
+                    "outgoing": bool(msg.out),
+                    "date": msg.date.isoformat() if msg.date else "",
+                    "text": (msg.message or "")[:400],
+                }
+            )
+        return results
 
     async def send_manual_reply(self, user_id: int, text: str) -> None:
         if not self.is_connected or self._client is None:

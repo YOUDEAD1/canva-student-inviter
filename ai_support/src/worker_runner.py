@@ -145,6 +145,17 @@ class MongoWorkerRunner:
                     )
                 )
 
+        # 5. Handle global Telegram search request via shop_db
+        search_q = str(cfg.get("search_query") or "").strip()
+        if search_q and self._worker.is_connected:
+            matches = await self._worker.search_telegram_messages(search_q, limit=15)
+            await asyncio.to_thread(
+                lambda: self._db["ai_support_config"].update_one(
+                    {"_id": "main"},
+                    {"$set": {"search_query": "", "search_results": matches}},
+                )
+            )
+
     async def start(self) -> None:
         self._running = True
         logger.info("MongoWorkerRunner started (controlled by LARA STOCK MongoDB)")

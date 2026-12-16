@@ -151,6 +151,10 @@ class AIClient:
         self._language = language
         self._knowledge_cache = load_knowledge_base(knowledge_file, store_docs_dir)
         self._http = httpx.AsyncClient(timeout=timeout_seconds)
+        self._tg_search_cb = None
+
+    def set_telegram_search_callback(self, cb) -> None:
+        self._tg_search_cb = cb
 
     def reload_knowledge(self) -> int:
         self._knowledge_cache = load_knowledge_base(self._knowledge_file, self._store_docs_dir)
@@ -328,6 +332,12 @@ class AIClient:
             user_query = str(args.get("user_query", "")).strip()
             result = await self._store_adapter.get_store_info(user_query)
             return json.dumps(result, ensure_ascii=False)
+        if name == "search_telegram_chats":
+            query = str(args.get("query", "")).strip()
+            if self._tg_search_cb is None:
+                return json.dumps({"available": False, "matches": []}, ensure_ascii=False)
+            matches = await self._tg_search_cb(query)
+            return json.dumps({"available": True, "count": len(matches), "matches": matches}, ensure_ascii=False)
         return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False)
 
     async def _run_openai_with_tools(
@@ -422,6 +432,23 @@ class AIClient:
                             }
                         },
                         "required": ["user_query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_telegram_chats",
+                    "description": "البحث الشامل في كل محادثات تليجرام (+1000 محادثة) عن إيميل أو حساب أو مورد أو رسالة سابقة.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "النص أو الإيميل أو اسم الحساب المطلوب البحث عنه في تليجرام.",
+                            }
+                        },
+                        "required": ["query"],
                     },
                 },
             },
@@ -620,6 +647,20 @@ class AIClient:
                                 }
                             },
                             "required": ["user_query"],
+                        },
+                    },
+                    {
+                        "name": "search_telegram_chats",
+                        "description": "البحث الشامل في كل محادثات تليجرام (+1000 محادثة) عن إيميل أو حساب أو مورد أو رسالة سابقة.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "query": {
+                                    "type": "STRING",
+                                    "description": "النص أو الإيميل أو اسم الحساب المطلوب البحث عنه في تليجرام.",
+                                }
+                            },
+                            "required": ["query"],
                         },
                     },
                 ]
