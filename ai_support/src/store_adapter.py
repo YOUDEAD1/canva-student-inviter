@@ -386,33 +386,67 @@ class StoreAdapter:
                 error=f"MongoDB lookup failed: {exc}",
             )
 
-    async def search_products(self, query: str) -> dict[str, Any]:
+    async def search_products(
+        self, query: str, only_in_stock: bool = False
+    ) -> dict[str, Any]:
         if self._mode != "mongodb":
             return {"configured": False, "products": []}
-        return await asyncio.to_thread(self._search_products_sync, query.strip())
+        return await asyncio.to_thread(
+            self._search_products_sync, query.strip(), only_in_stock
+        )
 
-    def _search_products_sync(self, query: str) -> dict[str, Any]:
+    def _search_products_sync(
+        self, query: str, only_in_stock: bool = False
+    ) -> dict[str, Any]:
         try:
             db = self._get_mongo_db()
             filt: dict[str, Any] = {}
             if query:
                 rx = {"$regex": re.escape(query), "$options": "i"}
                 filt = {"$or": [{"name_ar": rx}, {"name_en": rx}, {"desc_ar": rx}, {"desc_en": rx}]}
+
+            def _clean_desc(raw: Any) -> str:
+                txt = re.sub(r"<tg-emoji[^>]*>.*?</tg-emoji>", "", str(raw or ""))
+                txt = re.sub(r"<[^>]+>", "", txt)
+                return txt.strip()[:2000]
+
             items = []
             for p in db["products"].find(
-                filt, {"id": 1, "name_ar": 1, "name_en": 1, "price": 1, "cost": 1, "desc_ar": 1, "desc_en": 1}
-            ).limit(8):
+                filt,
+                {
+                    "id": 1,
+                    "name_ar": 1,
+                    "name_en": 1,
+                    "price": 1,
+                    "cost": 1,
+                    "is_manual": 1,
+                    "desc_ar": 1,
+                    "desc_en": 1,
+                },
+            ).limit(25):
+                pid = p.get("id")
+                is_manual = bool(p.get("is_manual"))
+                stock_count = db["product_stock"].count_documents(
+                    {"product_id": pid, "is_sold": {"$ne": True}}
+                )
+                in_stock = is_manual or stock_count > 0
+                if only_in_stock and not in_stock:
+                    continue
                 items.append(
                     {
-                        "id": str(p.get("id", "")),
+                        "id": str(pid or ""),
                         "name_ar": str(p.get("name_ar") or ""),
                         "name_en": str(p.get("name_en") or ""),
                         "price_usd": p.get("price"),
                         "internal_cost_usd": p.get("cost"),
-                        "desc_ar": str(p.get("desc_ar") or "")[:400],
-                        "desc_en": str(p.get("desc_en") or "")[:400],
+                        "in_stock": in_stock,
+                        "stock_count": "manual" if is_manual else stock_count,
+                        "desc_ar": _clean_desc(p.get("desc_ar")),
+                        "desc_en": _clean_desc(p.get("desc_en")),
                     }
                 )
+                if len(items) >= 10:
+                    break
             return {"configured": True, "count": len(items), "products": items}
         except Exception as exc:
             return {"configured": True, "error": str(exc), "products": []}

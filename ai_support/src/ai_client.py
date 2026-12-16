@@ -181,7 +181,7 @@ class AIClient:
             "3. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو طلب تعويضاً، أو سأل هل المنتج بضمان أم بدون ضمان، استخدم أداة `lookup_order` أولاً. قارن وقت أول رسالة شكوى أرسلها العميل (`complaint_time_iso`) مع وقت انتهاء الضمان (`warranty_expires_at` / `warranty_expired_at_complaint`)؛ إذا انتهى الضمان (أو كان المنتج بدون ضمان) أخبره بلطف مع ذكر وقت الشراء ومدة الضمان.\n"
             "4. إذا أرسل العميل TXID / هاش معاملة أو واجه مشكلة إيداع، استخدم أداة `lookup_transaction` لجلب كل تفاصيل الـ TXID وتاريخه وصاحبه؛ إذا ظهر `impersonation_alert: true` (صاحب المعاملة حساب مختلف)، لا تؤكد له الشحن وأضف `[ESCALATE]` ليراجع الأدمن الاشتباه بالانتحال.\n"
             "5. إذا كانت مشكلة العميل في تحويل **Binance ID / Binance Pay**، أخبره بوضوح أن يضع الـ **Order ID** في عملية الدفع، وإذا انتهت مهلة عملية الدفع يعيد إنشاء عملية دفع جديدة ويضع فيها الـ **Order ID** ليتم شحن رصيده.\n"
-            "6. إذا سأل العميل عن أي منتج أو لم يفهم وصف المنتج أو أراد معرفة الأسعار والتحديثات الجديدة في المتجر، استخدم أداة `search_products` لقراءة المنتجات والأوصاف الحية من قاعدة البيانات وشرحها له بوضوح.\n"
+            "6. إذا سأل العميل عن أي منتج أو أراد معرفة المنتجات المتوفرة، استخدم `search_products`. **اعرض فقط المنتجات التي `in_stock: true` (المتوفرة فعلاً)**؛ وإذا طلب منتجاً محدداً وكان `in_stock: false` أخبره بوضوح أنه نافد حالياً واقترح بديلاً متوفراً. وعند شرح أي منتج، اشرح له **كامل تفاصيله** من `desc_ar`/`desc_en` (السعر، المدة، طريقة الاستخدام، أي قيود أو مشاكل معروفة، وشروط الضمان بالتفصيل).\n"
             "7. إذا جاء شخص يعرض **بيع منتج أو حسابات للمتجر (مورّد/بائع)**: استخدم `search_products` أولاً لمعرفة سعر البيع (`price_usd`) والتكلفة الداخلية (`internal_cost_usd`) عندنا — **ولا تكشف التكلفة الداخلية للبائع أبداً** — ثم تفاوض معه بحزم وذكاء للحصول على **أقل سعر ممكن** أقل من تكلفتنا الحالية، واسأله عن الكمية والضمان والصيغة، وعند الوصول لعرض نهائي مناسب أضف `[ESCALATE]` ليراجع المالك العرض قبل الشراء.\n"
             "8. إذا أرسل العميل أي رابط، استخدم أداة `inspect_url` لفحصه: إذا ظهر أنه رابط مزيف/منتحل للمتجر (`possible_fake_store_link: true`) حذّره فوراً، وإذا كان رابطاً حقيقياً اقرأ محتواه واشرحه له بالتفصيل.\n"
             "9. إذا كانت قاعدة البيانات غير مربوطة أو السؤال خارج المعلومات المتاحة أو طلب العميل موظفاً بشرياً أو كانت هناك مشكلة دفع/استرجاع معقدة، "
@@ -219,13 +219,19 @@ class AIClient:
         image_b64: str = "",
         image_mime: str = "image/jpeg",
     ) -> AIReply:
+        stale_phrases = {"no need ty", "no need to buy", "hi", "hello"}
+        cleaned_history = [
+            m
+            for m in history
+            if not (m.role == "assistant" and m.content.strip().lower() in stale_phrases)
+        ] or list(history)
         system_prompt = self._build_system_prompt(customer_name, learned_style)
         if complaint_time_iso:
             system_prompt += f"\n\n[معلومة زمنية: وقت أول رسالة شكوى حالية من العميل = {complaint_time_iso}]"
         if self._provider == "openai_compatible":
             raw = await self._run_openai_with_tools(
                 system_prompt,
-                history,
+                cleaned_history,
                 customer_user_id=customer_user_id,
                 complaint_time_iso=complaint_time_iso,
                 image_b64=image_b64,
@@ -234,7 +240,7 @@ class AIClient:
         elif self._provider == "gemini":
             raw = await self._run_gemini_with_tools(
                 system_prompt,
-                history,
+                cleaned_history,
                 customer_user_id=customer_user_id,
                 complaint_time_iso=complaint_time_iso,
                 image_b64=image_b64,
@@ -269,7 +275,8 @@ class AIClient:
             return json.dumps(result, ensure_ascii=False)
         if name == "search_products":
             query = str(args.get("query", "")).strip()
-            result = await self._store_adapter.search_products(query)
+            only_in_stock = str(args.get("only_in_stock", "false")).lower() == "true"
+            result = await self._store_adapter.search_products(query, only_in_stock=only_in_stock)
             return json.dumps(result, ensure_ascii=False)
         if name == "inspect_url":
             url = str(args.get("url", "")).strip()
