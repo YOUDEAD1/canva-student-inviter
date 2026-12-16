@@ -359,8 +359,8 @@ class SupportStorage:
             for row in reversed(rows)
         ]
 
-    def get_recent_support_examples(self, limit: int = 12) -> list[tuple[str, str]]:
-        """Return recent (customer_text, support_reply) pairs for style reference."""
+    def get_recent_support_examples(self, limit: int = 20) -> list[tuple[str, str]]:
+        """Return recent substantive (customer_text, support_reply) pairs across all chats."""
         rows = self._conn.execute(
             """
             SELECT m1.content AS user_msg, m2.content AS assistant_msg
@@ -372,6 +372,8 @@ class SupportStorage:
                  WHERE user_id = m2.user_id AND id < m2.id AND role = 'user'
              )
             WHERE m2.role = 'assistant'
+              AND LENGTH(TRIM(m2.content)) >= 20
+              AND LOWER(TRIM(m2.content)) NOT IN ('no need ty', 'no need to buy', 'hi', 'hello', 'ok', 'okay')
             ORDER BY m2.id DESC
             LIMIT ?
             """,

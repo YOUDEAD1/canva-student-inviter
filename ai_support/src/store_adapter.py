@@ -427,13 +427,14 @@ class StoreAdapter:
                 pid = p.get("id")
                 is_manual = bool(p.get("is_manual"))
                 stock_count = db["product_stock"].count_documents(
-                    {"product_id": pid, "is_sold": {"$ne": True}}
+                    {"product_id": {"$in": [pid, str(pid)]}, "is_sold": {"$ne": True}}
                 )
                 in_stock = is_manual or stock_count > 0
                 if only_in_stock and not in_stock:
                     continue
                 items.append(
                     {
+                        "source": "products",
                         "id": str(pid or ""),
                         "name_ar": str(p.get("name_ar") or ""),
                         "name_en": str(p.get("name_en") or ""),
@@ -447,6 +448,30 @@ class StoreAdapter:
                 )
                 if len(items) >= 10:
                     break
+
+            if len(items) < 10:
+                ext_filt: dict[str, Any] = {"hidden": {"$ne": True}}
+                if query:
+                    rx = {"$regex": re.escape(query), "$options": "i"}
+                    ext_filt["$or"] = [{"name": rx}, {"desc": rx}]
+                for ep in db["ext_products"].find(
+                    ext_filt,
+                    {"ext_id": 1, "name": 1, "desc": 1, "sell_price": 1, "base_price": 1},
+                ).limit(10 - len(items)):
+                    items.append(
+                        {
+                            "source": "ext_products",
+                            "id": str(ep.get("ext_id") or ep.get("_id") or ""),
+                            "name_ar": str(ep.get("name") or ""),
+                            "name_en": str(ep.get("name") or ""),
+                            "price_usd": ep.get("sell_price"),
+                            "internal_cost_usd": ep.get("base_price"),
+                            "in_stock": True,
+                            "stock_count": "api_on_demand",
+                            "desc_ar": _clean_desc(ep.get("desc")),
+                            "desc_en": _clean_desc(ep.get("desc")),
+                        }
+                    )
             return {"configured": True, "count": len(items), "products": items}
         except Exception as exc:
             return {"configured": True, "error": str(exc), "products": []}
