@@ -16,7 +16,7 @@ ESCALATE_TAG = "[ESCALATE]"
 ALLOWED_DOC_EXTENSIONS = {
     ".md", ".txt", ".json", ".py", ".js", ".ts", ".tsx", ".jsx", ".php", ".html", ".sql", ".yml", ".yaml"
 }
-MAX_DOCS_CHARS = 32_000
+MAX_DOCS_CHARS = 180_000
 
 
 @dataclass(frozen=True)
@@ -187,7 +187,8 @@ class AIClient:
             "5. إذا سأل العميل عن المنتجات المتوفرة أو عن منتج معين، استخدم `search_products`: اعرض المنتجات المتوفرة (`in_stock: true`)، وإذا طلب منتجاً نافداً (`in_stock: false`) أخبره بوضوح أنه غير متوفر حالياً واقترح بديلاً متوفراً. اشرح له **كامل تفاصيل المنتج** (السعر، المدة، طريقة التشغيل، المشاكل أو القيود المحتملة، وشروط الضمان).\n"
             "6. إذا جاء شخص يعرض **بيع منتج أو حسابات للمتجر (مورّد/بائع)**: استخدم `search_products` لمعرفة سعر البيع (`price_usd`) والتكلفة الداخلية (`internal_cost_usd`) — **ولا تكشف التكلفة الداخلية أبداً** — ثم تفاوض معه بذكاء للحصول على **أقل سعر ممكن** أقل من تكلفتنا، واسأله عن الكمية والضمان والصيغة، وعند الوصول لعرض نهائي أضف `[ESCALATE]` ليوافق المالك.\n"
             "7. إذا أرسل العميل أي رابط، استخدم `inspect_url` لفحصه: حذّره فوراً إذا كان مزيفاً (`possible_fake_store_link: true`)، أو اقرأ محتواه واشرحه له بالتفصيل.\n"
-            "8. إذا احتاج الأمر تدخلاً بشرياً أو تعذر حله تلقائياً، أبلغه بذلك وأضف `[ESCALATE]` في نهاية الرد.\n"
+            "8. إذا سأل العميل عن أي ميزة في البوت أو الموقع (مثل فيديو شرح استخدام الموقع `/start` -> «شرح استخدام الموقع»، نظام الإحالات، VIP، طرق الدفع، أو رصيده)، راجع كود وملفات المتجر المرفقة واستخدم `get_store_info` لقراءة الإعدادات وبيانات العميل الحية من قاعدة البيانات.\n"
+            "9. إذا احتاج الأمر تدخلاً بشرياً أو تعذر حله تلقائياً، أبلغه بذلك وأضف `[ESCALATE]` في نهاية الرد.\n"
             f"{style_block}\n"
             "--- معلومات وملفات المتجر ---\n"
             f"{kb}"
@@ -284,6 +285,10 @@ class AIClient:
             url = str(args.get("url", "")).strip()
             result = await self._store_adapter.inspect_url(url)
             return json.dumps(result, ensure_ascii=False)
+        if name == "get_store_info":
+            user_query = str(args.get("user_query", "")).strip()
+            result = await self._store_adapter.get_store_info(user_query)
+            return json.dumps(result, ensure_ascii=False)
         return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False)
 
     async def _run_openai_with_tools(
@@ -361,6 +366,23 @@ class AIClient:
                             }
                         },
                         "required": ["url"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_store_info",
+                    "description": "قراءة إعدادات المتجر الحية من قاعدة البيانات (فيديو الشرح، الإحالات، المحافظ العامة) ومعلومات حساب العميل ورصيده.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "user_query": {
+                                "type": "string",
+                                "description": "معرف العميل أو @username (أو فارغ لإعدادات المتجر العامة فقط).",
+                            }
+                        },
+                        "required": ["user_query"],
                     },
                 },
             },
@@ -545,6 +567,20 @@ class AIClient:
                                 }
                             },
                             "required": ["url"],
+                        },
+                    },
+                    {
+                        "name": "get_store_info",
+                        "description": "قراءة إعدادات المتجر الحية من قاعدة البيانات (فيديو الشرح، الإحالات، المحافظ العامة) ومعلومات حساب العميل ورصيده.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "user_query": {
+                                    "type": "STRING",
+                                    "description": "معرف العميل أو @username (أو فارغ لإعدادات المتجر العامة فقط).",
+                                }
+                            },
+                            "required": ["user_query"],
                         },
                     },
                 ]

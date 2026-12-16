@@ -476,6 +476,59 @@ class StoreAdapter:
         except Exception as exc:
             return {"configured": True, "error": str(exc), "products": []}
 
+    async def get_store_info(self, user_query: str = "") -> dict[str, Any]:
+        """Read non-secret live store settings, announcements, and optional customer profile from MongoDB."""
+        if self._mode != "mongodb":
+            return {"configured": False}
+        return await asyncio.to_thread(self._get_store_info_sync, user_query.strip())
+
+    def _get_store_info_sync(self, user_query: str = "") -> dict[str, Any]:
+        try:
+            db = self._get_mongo_db()
+            secret_words = ("key", "secret", "token", "pass", "session", "priv")
+            public_settings: dict[str, Any] = {}
+            for s in db["settings"].find({}, {"key": 1, "value": 1}).limit(60):
+                k = str(s.get("key") or "")
+                if not k or any(w in k.lower() for w in secret_words):
+                    continue
+                val = s.get("value")
+                if isinstance(val, (str, int, float, bool)):
+                    public_settings[k] = str(val)[:400]
+                elif isinstance(val, dict):
+                    public_settings[k] = str(val)[:400]
+
+            customer_info = None
+            if user_query:
+                u_filt: dict[str, Any]
+                if user_query.lstrip("-").isdigit():
+                    u_filt = {"user_id": int(user_query)}
+                else:
+                    uname = user_query.lstrip("@")
+                    u_filt = {"username": {"$regex": f"^{re.escape(uname)}$", "$options": "i"}}
+                u = db["users"].find_one(
+                    u_filt,
+                    {"user_id": 1, "username": 1, "name": 1, "balance": 1, "lang": 1, "created_at": 1, "ref_v2_earned": 1},
+                )
+                if u:
+                    customer_info = {
+                        "user_id": u.get("user_id"),
+                        "username": u.get("username"),
+                        "name": u.get("name"),
+                        "balance_usd": u.get("balance"),
+                        "lang": u.get("lang"),
+                        "joined_at": _format_ts(u.get("created_at"), u.get("_id")),
+                        "referral_earned_usd": u.get("ref_v2_earned"),
+                    }
+
+            return {
+                "configured": True,
+                "store_url": "https://larastock.store",
+                "public_settings": public_settings,
+                "customer_info": customer_info,
+            }
+        except Exception as exc:
+            return {"configured": True, "error": str(exc)}
+
     async def inspect_url(self, url: str) -> dict[str, Any]:
         ok, host_or_err = _is_safe_public_url(url)
         if not ok:
