@@ -28,6 +28,7 @@ class OrderRecord:
     warranty_details: str
     status: str
     delivered_email: str = ""
+    delivered_credentials: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class StoreLookupResult:
                     "warranty_details": o.warranty_details,
                     "status": o.status,
                     "delivered_email": o.delivered_email,
+                    "delivered_credentials": o.delivered_credentials,
                 }
                 for o in self.orders
             ],
@@ -225,7 +227,10 @@ class StoreAdapter:
             self._mongo_client = None
 
     async def lookup_orders(
-        self, query: str, complaint_time_iso: str = ""
+        self,
+        query: str,
+        complaint_time_iso: str = "",
+        requesting_user_id: Optional[int] = None,
     ) -> StoreLookupResult:
         cleaned = query.strip()
         if not cleaned:
@@ -241,7 +246,7 @@ class StoreAdapter:
 
         if self._mode == "mongodb":
             return await asyncio.to_thread(
-                self._lookup_mongodb_sync, cleaned, complaint_time_iso
+                self._lookup_mongodb_sync, cleaned, complaint_time_iso, requesting_user_id
             )
 
         if self._mode == "http_api":
@@ -264,6 +269,7 @@ class StoreAdapter:
         status: str,
         complaint_dt: Optional[datetime],
         delivered_email: str = "",
+        delivered_credentials: str = "",
     ) -> OrderRecord:
         has_w, w_mins, w_details = parse_warranty_info(desc, product_name)
         expires_str = "غير محدد"
@@ -291,6 +297,7 @@ class StoreAdapter:
             warranty_details=w_details,
             status=status,
             delivered_email=delivered_email,
+            delivered_credentials=delivered_credentials,
         )
 
     @staticmethod
@@ -300,7 +307,10 @@ class StoreAdapter:
         return m.group(0) if m else ""
 
     def _lookup_mongodb_sync(
-        self, query: str, complaint_time_iso: str = ""
+        self,
+        query: str,
+        complaint_time_iso: str = "",
+        requesting_user_id: Optional[int] = None,
     ) -> StoreLookupResult:
         try:
             db = self._get_mongo_db()
@@ -371,16 +381,24 @@ class StoreAdapter:
                         or ""
                     )
                     desc = str(prod.get("desc_ar") or prod.get("desc_en") or "")
+                    owner_uid = doc.get("user_id")
+                    is_owner = (
+                        requesting_user_id is not None
+                        and owner_uid is not None
+                        and int(owner_uid) == int(requesting_user_id)
+                    )
+                    creds = str(doc.get("code_delivered") or "")[:300] if is_owner else ""
                     records.append(
                         self._build_order_record(
                             order_id=str(doc.get("order_id") or doc.get("_id")),
-                            customer_id=str(doc.get("user_id") or ""),
+                            customer_id=str(owner_uid or ""),
                             product_name=pname,
                             purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
                             desc=desc,
                             status="delivered" if doc.get("code_delivered") else "recorded",
                             complaint_dt=complaint_dt,
                             delivered_email=self._extract_email_only(doc.get("code_delivered")),
+                            delivered_credentials=creds,
                         )
                     )
 
