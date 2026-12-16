@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from bson import ObjectId
@@ -429,10 +429,10 @@ class StoreAdapter:
     ) -> dict[str, Any]:
         try:
             db = self._get_mongo_db()
-            filt: dict[str, Any] = {}
+            filt: dict[str, Any] = {"is_hidden": {"$ne": True}}
             if query:
                 rx = {"$regex": re.escape(query), "$options": "i"}
-                filt = {"$or": [{"name_ar": rx}, {"name_en": rx}, {"desc_ar": rx}, {"desc_en": rx}]}
+                filt["$or"] = [{"name_ar": rx}, {"name_en": rx}, {"desc_ar": rx}, {"desc_en": rx}]
 
             def _clean_desc(raw: Any) -> str:
                 txt = re.sub(r"<tg-emoji[^>]*>.*?</tg-emoji>", "", str(raw or ""))
@@ -471,6 +471,7 @@ class StoreAdapter:
                         "internal_cost_usd": p.get("cost"),
                         "in_stock": in_stock,
                         "stock_count": "manual" if is_manual else stock_count,
+                        "product_url": f"https://larastock.store/p/{quote(str(pid), safe='')}",
                         "desc_ar": _clean_desc(p.get("desc_ar")),
                         "desc_en": _clean_desc(p.get("desc_en")),
                     }
@@ -497,6 +498,7 @@ class StoreAdapter:
                             "internal_cost_usd": ep.get("base_price"),
                             "in_stock": True,
                             "stock_count": "api_on_demand",
+                            "product_url": "https://larastock.store",
                             "desc_ar": _clean_desc(ep.get("desc")),
                             "desc_en": _clean_desc(ep.get("desc")),
                         }
