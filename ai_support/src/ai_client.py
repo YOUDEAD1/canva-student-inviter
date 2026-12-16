@@ -30,11 +30,17 @@ class AIClientError(RuntimeError):
 
 
 def _detect_customer_language(history: Sequence[ChatMessage]) -> str:
-    """Detect the language/script of the customer's latest message(s) to enforce matching reply language."""
-    user_texts = [m.content for m in reversed(history) if m.role == "user" and m.content.strip()]
+    """Detect the language/script of the customer's latest real message(s) to enforce matching reply language."""
+    user_texts = [
+        m.content
+        for m in reversed(history)
+        if m.role == "user"
+        and m.content.strip()
+        and not m.content.strip().startswith("[")
+    ]
     sample = " ".join(user_texts[:2]).strip()
     if not sample:
-        return "the same language as the customer"
+        return "English (or the language of the previous messages in the chat)"
     if re.search(r"[\u0600-\u06FF]", sample):
         return "Arabic"
     if re.search(r"[\u0400-\u04FF]", sample):

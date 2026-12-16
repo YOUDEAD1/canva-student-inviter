@@ -255,7 +255,7 @@ class SupportWorker:
 
         if not text:
             if event.message.media:
-                text = "[أرسل العميل صورة/مرفقاً]"
+                text = "[Customer sent an image/attachment]"
             else:
                 return
 
