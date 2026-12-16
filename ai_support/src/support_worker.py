@@ -453,7 +453,7 @@ class SupportWorker:
             history = self._storage.get_recent_messages(
                 user_id, max(20, self._config.max_history_messages)
             )
-        if not history:
+        if not history or history[-1].role != "user":
             return
 
         # Keep active conversation thread (break only on >48h time gap)

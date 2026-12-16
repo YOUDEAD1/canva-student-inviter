@@ -639,7 +639,16 @@ class AIClient:
                         continue
                     await asyncio.sleep(2.5)
                     resp = await self._http.post(url, headers=headers, json=payload)
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    err_body = (resp.text or "")[:300]
+                    last_exc = httpx.HTTPStatusError(
+                        f"Status {resp.status_code}: {err_body}",
+                        request=resp.request,
+                        response=resp,
+                    )
+                    if resp.status_code in {429, 402}:
+                        continue
+                    break
                 self._key_index = idx
                 data = resp.json()
                 return data["choices"][0]["message"]
@@ -766,10 +775,15 @@ class AIClient:
         contents: list[dict[str, Any]] = []
         for idx, item in enumerate(history):
             role = "model" if item.role == "assistant" else "user"
-            parts: list[dict[str, Any]] = [{"text": item.content}]
+            text_val = (item.content or "").strip() or "..."
+            parts: list[dict[str, Any]] = [{"text": text_val}]
             if idx == len(history) - 1 and role == "user" and image_b64:
                 parts.append({"inlineData": {"mimeType": image_mime, "data": image_b64}})
             contents.append({"role": role, "parts": parts})
+        while len(contents) > 1 and contents[-1]["role"] == "model":
+            contents.pop()
+        if not contents or contents[-1]["role"] == "model":
+            contents.append({"role": "user", "parts": [{"text": "يرجى المتابعة والرد على العميل."}]})
 
         for _ in range(3):
             parts = await self._gemini_contents_call(system_prompt, contents, tools=tools)
@@ -820,9 +834,16 @@ class AIClient:
         self, system_prompt: str, history: Sequence[ChatMessage], tools: list[dict] | None
     ) -> dict[str, str]:
         contents = [
-            {"role": "model" if item.role == "assistant" else "user", "parts": [{"text": item.content}]}
+            {
+                "role": "model" if item.role == "assistant" else "user",
+                "parts": [{"text": (item.content or "").strip() or "..."}],
+            }
             for item in history
         ]
+        while len(contents) > 1 and contents[-1]["role"] == "model":
+            contents.pop()
+        if not contents or contents[-1]["role"] == "model":
+            contents.append({"role": "user", "parts": [{"text": "يرجى المتابعة والرد."}]})
         parts = await self._gemini_contents_call(system_prompt, contents, tools=tools)
         texts = [p["text"] for p in parts if "text" in p]
         return {"text": "\n".join(texts).strip()}
@@ -868,7 +889,16 @@ class AIClient:
                         continue
                     await asyncio.sleep(2.5)
                     resp = await self._http.post(url, headers=headers, json=payload)
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    err_body = (resp.text or "")[:300]
+                    last_exc = httpx.HTTPStatusError(
+                        f"Status {resp.status_code}: {err_body}",
+                        request=resp.request,
+                        response=resp,
+                    )
+                    if resp.status_code in {429, 402}:
+                        continue
+                    break
                 self._key_index = idx
                 data = resp.json()
                 return data["candidates"][0]["content"]["parts"]
