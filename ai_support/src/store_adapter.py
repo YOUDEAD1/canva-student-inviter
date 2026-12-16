@@ -27,6 +27,7 @@ class OrderRecord:
     warranty_expired_at_complaint: Optional[bool]
     warranty_details: str
     status: str
+    delivered_email: str = ""
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,7 @@ class StoreLookupResult:
                     "warranty_expired_at_complaint": o.warranty_expired_at_complaint,
                     "warranty_details": o.warranty_details,
                     "status": o.status,
+                    "delivered_email": o.delivered_email,
                 }
                 for o in self.orders
             ],
@@ -261,6 +263,7 @@ class StoreAdapter:
         desc: str,
         status: str,
         complaint_dt: Optional[datetime],
+        delivered_email: str = "",
     ) -> OrderRecord:
         has_w, w_mins, w_details = parse_warranty_info(desc, product_name)
         expires_str = "غير محدد"
@@ -287,7 +290,14 @@ class StoreAdapter:
             warranty_expired_at_complaint=expired_at_complaint,
             warranty_details=w_details,
             status=status,
+            delivered_email=delivered_email,
         )
+
+    @staticmethod
+    def _extract_email_only(raw_delivery: Any) -> str:
+        text = str(raw_delivery or "").strip()
+        m = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
+        return m.group(0) if m else ""
 
     def _lookup_mongodb_sync(
         self, query: str, complaint_time_iso: str = ""
@@ -370,6 +380,7 @@ class StoreAdapter:
                             desc=desc,
                             status="delivered" if doc.get("code_delivered") else "recorded",
                             complaint_dt=complaint_dt,
+                            delivered_email=self._extract_email_only(doc.get("code_delivered")),
                         )
                     )
 
