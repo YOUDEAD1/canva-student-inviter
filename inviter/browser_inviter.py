@@ -11,69 +11,12 @@ from playwright.sync_api import BrowserContext, Locator, Page, sync_playwright
 
 from .audit_log import InviteRecord
 from .config import CANVA_PEOPLE_SETTINGS_URL, CanvaUiSelectors, DEFAULT_UI_SELECTORS
+from .cookies_utils import CookieFormatError, load_cookies_json, parse_cookies_json_text
 from .validators import chunk_list
 
 
 class CanvaBrowserError(RuntimeError):
     """Raised when Chrome automation cannot proceed."""
-
-
-def parse_cookies_json_text(raw_text: str, source_label: str = "cookies JSON") -> list[dict]:
-    """Parse and normalize exported browser cookies JSON text safely."""
-    try:
-        raw = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise CanvaBrowserError(f"Invalid JSON in {source_label}: {exc}") from exc
-
-    if isinstance(raw, dict) and isinstance(raw.get("cookies"), list):
-        items = raw["cookies"]
-    elif isinstance(raw, list):
-        items = raw
-    else:
-        raise CanvaBrowserError("Cookies JSON must be a list of cookie objects or {'cookies': [...]}.")
-
-    normalized: list[dict] = []
-    same_site_map = {
-        "no_restriction": "None",
-        "none": "None",
-        "lax": "Lax",
-        "strict": "Strict",
-    }
-    for c in items:
-        if not isinstance(c, dict):
-            continue
-        name = str(c.get("name", "")).strip()
-        value = str(c.get("value", ""))
-        domain = str(c.get("domain", "")).strip()
-        if not name or not domain:
-            continue
-        entry: dict = {
-            "name": name,
-            "value": value,
-            "domain": domain,
-            "path": str(c.get("path") or "/"),
-            "secure": bool(c.get("secure", False)),
-            "httpOnly": bool(c.get("httpOnly", False)),
-        }
-        exp = c.get("expirationDate", c.get("expires"))
-        if isinstance(exp, (int, float)) and exp > 0:
-            entry["expires"] = float(exp)
-        ss = str(c.get("sameSite") or "").strip().lower()
-        if ss in same_site_map:
-            entry["sameSite"] = same_site_map[ss]
-        normalized.append(entry)
-
-    if not normalized:
-        raise CanvaBrowserError(f"No valid cookie entries found in {source_label}.")
-    return normalized
-
-
-def load_cookies_json(cookies_file: str | Path) -> list[dict]:
-    """Load exported browser cookies JSON file (e.g. Cookie-Editor / Playwright format)."""
-    path = Path(cookies_file)
-    if not path.exists():
-        raise CanvaBrowserError(f"Cookies file not found: {path}")
-    return parse_cookies_json_text(path.read_text(encoding="utf-8"), source_label=str(path))
 
 
 def _open_chrome_page(
@@ -84,6 +27,7 @@ def _open_chrome_page(
     cookies_file: Optional[str | Path] = None,
     cookies_json_text: Optional[str] = None,
     headless: bool = False,
+    background_window: bool = False,
     browser_channel: Optional[str] = None,
     browser_engine: Optional[str] = None,
 ) -> tuple[object, BrowserContext, Page, bool]:
@@ -128,6 +72,8 @@ def _open_chrome_page(
             "--disable-blink-features=AutomationControlled",
             "--window-size=800,600",
         ]
+        if background_window:
+            launch_args.append("--window-position=-32000,-32000")
         if sys.platform.startswith("linux"):
             launch_args.extend(
                 [
@@ -178,11 +124,17 @@ def _open_chrome_page(
             page = context.pages[0] if context.pages else context.new_page()
 
     if cookies_json_text and cookies_json_text.strip():
-        context.add_cookies(
-            parse_cookies_json_text(cookies_json_text, source_label="cookies JSON input")
-        )
+        try:
+            context.add_cookies(
+                parse_cookies_json_text(cookies_json_text, source_label="cookies JSON input")
+            )
+        except CookieFormatError as exc:
+            raise CanvaBrowserError(str(exc)) from exc
     elif cookies_file:
-        context.add_cookies(load_cookies_json(cookies_file))
+        try:
+            context.add_cookies(load_cookies_json(cookies_file))
+        except CookieFormatError as exc:
+            raise CanvaBrowserError(str(exc)) from exc
 
     return browser, context, page, close_context
 
@@ -507,6 +459,7 @@ def send_invites_via_chrome(
     cookies_file: Optional[str | Path] = None,
     cookies_json_text: Optional[str] = None,
     headless: bool = False,
+    background_window: bool = False,
     browser_channel: Optional[str] = None,
     batch_size: int = 20,
     delay_seconds: float = 3.0,
@@ -531,6 +484,7 @@ def send_invites_via_chrome(
             cookies_file=cookies_file,
             cookies_json_text=cookies_json_text,
             headless=headless,
+            background_window=background_window,
             browser_channel=browser_channel,
         )
 

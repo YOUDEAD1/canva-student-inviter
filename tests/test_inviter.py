@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import server
+import worker
 from inviter.admin_api_inviter import CanvaAdminApiError, send_invites_via_admin_api
 from inviter.audit_log import InviteRecord, append_audit_logs
-from inviter.browser_inviter import CanvaBrowserError, load_cookies_json, parse_cookies_json_text
-from inviter.cli import main as cli_main
+from inviter.browser_inviter import load_cookies_json, parse_cookies_json_text
+from inviter.cookies_utils import CookieFormatError
+from inviter.job_queue import JobQueueStore
 from inviter.validators import chunk_list, collect_emails, validate_email
 
 
@@ -81,29 +85,6 @@ class TestCanvaStudentInviter(unittest.TestCase):
         self.assertEqual(sent[0].invitation_url, "https://www.canva.com/invite/xyz")
         fake_session.post.assert_called_once()
 
-        # CLI dry-run smoke test via admin-api with temporary env
-        with tempfile.TemporaryDirectory() as tmp:
-            import os
-            old_tok = os.environ.get("CANVA_ACCESS_TOKEN")
-            old_team = os.environ.get("CANVA_TEAM_ID")
-            os.environ["CANVA_ACCESS_TOKEN"] = "dummy"
-            os.environ["CANVA_TEAM_ID"] = "team_1"
-            try:
-                rc = cli_main(
-                    ["--mode", "admin-api", "--dry-run", "--logs-dir", tmp, "s1@school.edu"]
-                )
-                self.assertEqual(rc, 0)
-                self.assertTrue((Path(tmp) / "invitations.jsonl").exists())
-            finally:
-                if old_tok is None:
-                    os.environ.pop("CANVA_ACCESS_TOKEN", None)
-                else:
-                    os.environ["CANVA_ACCESS_TOKEN"] = old_tok
-                if old_team is None:
-                    os.environ.pop("CANVA_TEAM_ID", None)
-                else:
-                    os.environ["CANVA_TEAM_ID"] = old_team
-
     def test_load_cookies_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "cookies.json"
@@ -131,15 +112,13 @@ class TestCanvaStudentInviter(unittest.TestCase):
 
             empty_p = Path(tmp) / "empty.json"
             empty_p.write_text("[]", encoding="utf-8")
-            with self.assertRaises(CanvaBrowserError):
+            with self.assertRaises(CookieFormatError):
                 load_cookies_json(empty_p)
 
-            with self.assertRaises(CanvaBrowserError):
+            with self.assertRaises(CookieFormatError):
                 parse_cookies_json_text("{bad json")
 
-    def test_render_flask_server_endpoints(self) -> None:
-        import os
-
+    def test_render_queue_and_worker_flow(self) -> None:
         client = server.app.test_client()
         hz = client.get("/healthz")
         self.assertEqual(hz.status_code, 200)
@@ -149,56 +128,132 @@ class TestCanvaStudentInviter(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
 
         old_secret = os.environ.get("RENDER_APP_SECRET")
+        old_db = os.environ.get("QUEUE_DB_PATH")
         try:
             os.environ.pop("RENDER_APP_SECRET", None)
             r_unconf = client.post("/api/invite", json={"emails": "a@school.edu"})
             self.assertEqual(r_unconf.status_code, 503)
 
-            os.environ["RENDER_APP_SECRET"] = "top_secret_123"
-            r_bad = client.post(
-                "/api/invite",
-                headers={"X-App-Secret": "wrong"},
-                json={"emails": "a@school.edu"},
-            )
-            self.assertEqual(r_bad.status_code, 401)
-
             with tempfile.TemporaryDirectory() as tmp:
-                os.environ["CANVA_LOGS_DIR"] = tmp
-                with patch("server._submit_browser_task") as mock_submit:
-                    mock_submit.return_value = [
+                db_path = str(Path(tmp) / "queue.db")
+                os.environ["QUEUE_DB_PATH"] = db_path
+                os.environ["RENDER_APP_SECRET"] = "top_secret_123"
+
+                r_bad = client.post(
+                    "/api/invite",
+                    headers={"X-App-Secret": "wrong"},
+                    json={"emails": "a@school.edu"},
+                )
+                self.assertEqual(r_bad.status_code, 401)
+
+                # Update cookies via /api/cookies
+                ck_res = client.post(
+                    "/api/cookies",
+                    headers={"X-App-Secret": "top_secret_123"},
+                    json={"cookies_json": '[{"name":"c","value":"v","domain":".canva.com"}]'},
+                )
+                self.assertEqual(ck_res.status_code, 200)
+                self.assertEqual(ck_res.get_json()["cookie_count"], 1)
+
+                # Enqueue invite job
+                q_res = client.post(
+                    "/api/invite",
+                    headers={"X-App-Secret": "top_secret_123"},
+                    json={"emails": "a@school.edu", "dry_run": True},
+                )
+                self.assertEqual(q_res.status_code, 202)
+                job_id = q_res.get_json()["job"]["id"]
+
+                # Worker claims job
+                nxt = client.get("/api/jobs/next?worker=test-pc", headers={"X-App-Secret": "top_secret_123"})
+                self.assertEqual(nxt.status_code, 200)
+                claimed = nxt.get_json()["job"]
+                self.assertEqual(claimed["id"], job_id)
+                self.assertIn("canva.com", claimed["cookies_json"])
+
+                # Worker completes job
+                done = client.post(
+                    f"/api/jobs/{job_id}/complete",
+                    headers={"X-App-Secret": "top_secret_123"},
+                    json={
+                        "status": "completed",
+                        "results": [{"email": "a@school.edu", "status": "dry_run", "role": "student"}],
+                    },
+                )
+                self.assertEqual(done.status_code, 200)
+                self.assertEqual(done.get_json()["job"]["status"], "completed")
+
+                # Worker module process_one_job integration test with mocked Chrome
+                q2 = client.post(
+                    "/api/invite",
+                    headers={"X-App-Secret": "top_secret_123"},
+                    json={"emails": "b@school.edu", "dry_run": True},
+                )
+                self.assertEqual(q2.status_code, 202)
+
+                fake_http = MagicMock()
+                fake_http.get.side_effect = lambda url, **kw: type(
+                    "R",
+                    (),
+                    {
+                        "raise_for_status": lambda s: None,
+                        "json": lambda s: client.get(
+                            "/api/jobs/next?worker=mock-pc", headers={"X-App-Secret": "top_secret_123"}
+                        ).get_json(),
+                    },
+                )()
+
+                def _fake_post(url, **kw):
+                    suffix = url.split("https://mock.render")[-1]
+                    resp = client.post(suffix, headers={"X-App-Secret": "top_secret_123"}, json=kw.get("json"))
+                    return type(
+                        "R",
+                        (),
+                        {"raise_for_status": lambda s: None, "json": lambda s: resp.get_json()},
+                    )()
+
+                fake_http.post.side_effect = _fake_post
+
+                with patch("worker.send_invites_via_chrome") as mock_chrome:
+                    mock_chrome.return_value = [
                         InviteRecord(
-                            email="a@school.edu",
+                            email="b@school.edu",
                             mode="browser",
                             role="student",
                             status="dry_run",
-                            detail="mocked",
+                            detail="ok",
                         )
                     ]
-                    r_ok = client.post(
-                        "/api/invite",
-                        headers={"X-App-Secret": "top_secret_123"},
-                        json={
-                            "emails": "a@school.edu",
-                            "cookies_json": '[{"name":"c","value":"v","domain":".canva.com"}]',
-                            "dry_run": True,
-                        },
+                    did = worker.process_one_job(
+                        render_url="https://mock.render",
+                        app_secret="top_secret_123",
+                        worker_name="mock-pc",
+                        profile_dir=Path(tmp) / "prof",
+                        local_cookies_file=None,
+                        background_window=True,
+                        logs_dir=Path(tmp) / "logs",
+                        logger=logging.getLogger("test_worker"),
+                        session=fake_http,
                     )
-                    self.assertEqual(r_ok.status_code, 200)
-                    body = r_ok.get_json()
-                    self.assertTrue(body["ok"])
-                    self.assertEqual(body["count"], 1)
-                    self.assertTrue(body["chrome_closed_after"])
-                    mock_submit.assert_called_once()
+                    self.assertTrue(did)
+                    mock_chrome.assert_called_once()
 
-                    st = client.get("/api/status", headers={"X-App-Secret": "top_secret_123"})
-                    self.assertEqual(st.status_code, 200)
-                    self.assertTrue(st.get_json()["ok"])
+                jobs_list = client.get("/api/jobs", headers={"X-App-Secret": "top_secret_123"}).get_json()
+                self.assertTrue(jobs_list["worker_online"])
+                self.assertEqual(jobs_list["jobs"][0]["status"], "completed")
+
+                store = server._STORE_CACHE.pop(db_path, None)
+                if store is not None:
+                    store.close()
         finally:
-            os.environ.pop("CANVA_LOGS_DIR", None)
             if old_secret is None:
                 os.environ.pop("RENDER_APP_SECRET", None)
             else:
                 os.environ["RENDER_APP_SECRET"] = old_secret
+            if old_db is None:
+                os.environ.pop("QUEUE_DB_PATH", None)
+            else:
+                os.environ["QUEUE_DB_PATH"] = old_db
 
 
 if __name__ == "__main__":

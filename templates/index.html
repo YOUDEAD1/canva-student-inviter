@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Canva Student Inviter — Render</title>
+  <title>Canva Student Inviter</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -11,19 +11,26 @@
       font-family: "Segoe UI", Tahoma, sans-serif;
       background: #0b1120;
       color: #e2e8f0;
-      padding: 24px;
+      padding: 20px;
     }
     .wrap {
-      max-width: 720px;
+      max-width: 780px;
       margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .card {
       background: #111827;
       border: 1px solid #1f2937;
       border-radius: 14px;
-      padding: 24px;
+      padding: 20px;
     }
-    h1 { margin: 0 0 8px; font-size: 20px; color: #f8fafc; }
-    p.sub { margin: 0 0 20px; font-size: 13px; color: #94a3b8; }
-    label { display: block; margin-bottom: 14px; font-size: 13px; color: #cbd5e1; }
+    h1, h2 { margin: 0 0 8px; color: #f8fafc; }
+    h1 { font-size: 20px; }
+    h2 { font-size: 16px; }
+    p.sub { margin: 0 0 14px; font-size: 13px; color: #94a3b8; }
+    label { display: block; margin-bottom: 12px; font-size: 13px; color: #cbd5e1; }
     input, textarea {
       width: 100%;
       margin-top: 6px;
@@ -35,14 +42,14 @@
       font-family: inherit;
       font-size: 13px;
     }
-    textarea { min-height: 110px; direction: ltr; }
+    textarea { min-height: 96px; direction: ltr; }
     .row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
     .row input { width: auto; margin: 0; }
     .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
     button {
       flex: 1;
-      min-width: 160px;
-      padding: 11px;
+      min-width: 150px;
+      padding: 10px 14px;
       border-radius: 8px;
       border: none;
       background: #0ea5e9;
@@ -57,9 +64,29 @@
       border: 1px solid #334155;
     }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .pill {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #1e293b;
+      color: #cbd5e1;
+    }
+    .pill.on { background: #14532d; color: #bbf7d0; }
+    .pill.off { background: #78350f; color: #fde68a; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 10px; }
+    th, td {
+      padding: 8px 10px;
+      border-bottom: 1px solid #1f2937;
+      text-align: right;
+      vertical-align: top;
+    }
+    th { color: #94a3b8; font-weight: 600; }
+    .ltr { direction: ltr; text-align: left; }
     pre {
-      margin-top: 16px;
-      padding: 12px;
+      margin-top: 12px;
+      padding: 10px;
       border-radius: 8px;
       background: #0f172a;
       border: 1px solid #1e293b;
@@ -71,117 +98,165 @@
 </head>
 <body>
   <main class="wrap">
-    <h1>إرسال دعوات المتعلمين في كانفا</h1>
-    <p class="sub">يفتح كروم ويحمّل كانفا في السكون، وعند إرسال الدعوة ينفّذها ثم يغلق المتصفح.</p>
+    <section class="card">
+      <h1>إرسال دعوات متعلمي كانفا (طابور Render + جهازك)</h1>
+      <p class="sub">تُحفظ الطلبات هنا في الطابور، وعند تشغيل جهازك الويندوز يفتح كروم في الخلفية ويرسلها تلقائياً.</p>
 
-    <form id="inviteForm">
       <label>
         كلمة سر الوصول (RENDER_APP_SECRET)
-        <input id="secret" type="password" required placeholder="أدخل RENDER_APP_SECRET" />
+        <input id="secret" type="password" placeholder="أدخل RENDER_APP_SECRET" />
       </label>
 
-      <label>
-        إيميلات المتعلمين (إيميل في كل سطر أو مفصولة بفاصلة)
-        <textarea id="emails" required placeholder="student1@school.edu&#10;student2@school.edu"></textarea>
-      </label>
-
-      <label>
-        كوكيز كانفا JSON (اختياري إذا كانت محفوظة في متغير البيئة CANVA_COOKIES_JSON)
-        <textarea id="cookiesJson" placeholder='[{"name":"...","value":"...","domain":".canva.com"}]'></textarea>
-      </label>
-
-      <div class="row">
-        <input id="dryRun" type="checkbox" checked />
-        <label for="dryRun" style="margin:0;">وضع التجربة (dry-run — تعبئة فقط دون إرسال فعلي)</label>
+      <div class="btn-row" style="align-items:center;">
+        <button id="refreshBtn" type="button" class="sec">تحديث الحالة والطلبات</button>
+        <span id="workerBadge" class="pill">حالة الجهاز: غير معروف</span>
+        <span id="cookieBadge" class="pill">الكوكيز: غير معروف</span>
       </div>
+    </section>
 
-      <div class="row">
-        <input id="keepWarm" type="checkbox" />
-        <label for="keepWarm" style="margin:0;">إبقاء كروم مفتوحاً في السكون بعد الإرسال (اتركه غير محدد ليُطفأ بعد الدعوة)</label>
+    <section class="card">
+      <h2>إضافة طلب دعوات جديد</h2>
+      <form id="inviteForm">
+        <label>
+          إيميلات المتعلمين (إيميل في كل سطر أو مفصولة بفاصلة)
+          <textarea id="emails" required placeholder="student1@school.edu&#10;student2@school.edu"></textarea>
+        </label>
+
+        <div class="row">
+          <input id="dryRun" type="checkbox" />
+          <label for="dryRun" style="margin:0;">وضع التجربة فقط (dry-run — بدون إرسال فعلي)</label>
+        </div>
+
+        <button id="submitBtn" type="submit">إضافة للطابور وإرسال تلقائي</button>
+      </form>
+      <pre id="output" hidden></pre>
+    </section>
+
+    <section class="card">
+      <h2>تغيير / تحديث الكوكيز أو السيشن</h2>
+      <p class="sub">يمكنك لصق كوكيز جديدة من إضافة كروم في أي وقت وسيستخدمها جهازك تلقائياً في الطلبات القادمة.</p>
+      <textarea id="cookiesJson" placeholder='[{"name":"...","value":"...","domain":".canva.com"}]'></textarea>
+      <div class="btn-row" style="margin-top:10px;">
+        <button id="saveCookiesBtn" type="button" class="sec">حفظ الكوكيز الجديدة</button>
       </div>
+      <pre id="cookieOut" hidden></pre>
+    </section>
 
-      <div class="btn-row">
-        <button id="submitBtn" type="submit">إرسال الدعوات</button>
-        <button id="warmBtn" type="button" class="sec">تجهيز كروم للسكون (Warm Up)</button>
-        <button id="statusBtn" type="button" class="sec">حالة كروم</button>
-      </div>
-    </form>
-
-    <pre id="output" hidden></pre>
+    <section class="card">
+      <h2>سجل الطلبات الأخيرة</h2>
+      <div id="jobsWrap" class="sub">أدخل كلمة السر واضغط تحديث لعرض الطلبات.</div>
+    </section>
   </main>
 
   <script>
-    const form = document.getElementById("inviteForm");
-    const out = document.getElementById("output");
-    const submitBtn = document.getElementById("submitBtn");
-    const warmBtn = document.getElementById("warmBtn");
-    const statusBtn = document.getElementById("statusBtn");
+    const secretEl = document.getElementById("secret");
+    const workerBadge = document.getElementById("workerBadge");
+    const cookieBadge = document.getElementById("cookieBadge");
+    const outputEl = document.getElementById("output");
+    const cookieOutEl = document.getElementById("cookieOut");
+    const jobsWrap = document.getElementById("jobsWrap");
 
-    function setBusy(busy, msg) {
-      submitBtn.disabled = busy;
-      warmBtn.disabled = busy;
-      statusBtn.disabled = busy;
-      out.hidden = false;
-      if (msg) out.textContent = msg;
+    const savedSec = localStorage.getItem("canva_app_secret");
+    if (savedSec) secretEl.value = savedSec;
+    secretEl.addEventListener("change", () => localStorage.setItem("canva_app_secret", secretEl.value));
+
+    function updateBadges(data) {
+      if (data.worker_online) {
+        workerBadge.textContent = "جهازك متصل الآن (" + (data.worker_name || "PC") + ")";
+        workerBadge.className = "pill on";
+      } else {
+        const last = data.worker_last_seen_utc ? data.worker_last_seen_utc.slice(0, 19).replace("T", " ") + " UTC" : "لم يتصل بعد";
+        workerBadge.textContent = "جهازك متوقف / ينتظر التشغيل (آخر اتصال: " + last + ")";
+        workerBadge.className = "pill off";
+      }
+      if (data.has_saved_cookies) {
+        cookieBadge.textContent = "الكوكيز: محفوظة";
+        cookieBadge.className = "pill on";
+      } else {
+        cookieBadge.textContent = "الكوكيز: يستخدم كوكيز الجهاز المحلي";
+        cookieBadge.className = "pill";
+      }
     }
 
-    form.addEventListener("submit", async (e) => {
+    function renderJobs(jobs) {
+      if (!jobs || !jobs.length) {
+        jobsWrap.textContent = "لا توجد طلبات مسجلة بعد.";
+        return;
+      }
+      let html = "<table><thead><tr><th>المعرّف</th><th>الإيميلات</th><th>الحالة</th><th>النتيجة</th></tr></thead><tbody>";
+      for (const j of jobs) {
+        const emails = (j.emails || []).join(", ");
+        const detail = j.error ? j.error : (j.results || []).map(r => `${r.email}: ${r.status}`).join(" | ");
+        html += `<tr><td class="ltr">${j.id}</td><td class="ltr">${emails}</td><td>${j.status}${j.dry_run ? " (dry)" : ""}</td><td class="ltr">${detail || "-"}</td></tr>`;
+      }
+      html += "</tbody></table>";
+      jobsWrap.innerHTML = html;
+    }
+
+    async function refreshJobs() {
+      const sec = secretEl.value.trim();
+      if (!sec) return;
+      try {
+        const res = await fetch("/api/jobs", { headers: { "X-App-Secret": sec } });
+        const data = await res.json();
+        if (!res.ok) {
+          jobsWrap.textContent = data.error || "تعذر جلب الطلبات.";
+          return;
+        }
+        updateBadges(data);
+        renderJobs(data.jobs);
+      } catch (err) {
+        jobsWrap.textContent = err.message;
+      }
+    }
+
+    document.getElementById("refreshBtn").addEventListener("click", refreshJobs);
+
+    document.getElementById("inviteForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      setBusy(true, "جاري إرسال الدعوة عبر كروم...");
+      const sec = secretEl.value.trim();
+      localStorage.setItem("canva_app_secret", sec);
+      outputEl.hidden = false;
+      outputEl.textContent = "جاري إضافة الطلب...";
       try {
         const res = await fetch("/api/invite", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-App-Secret": document.getElementById("secret").value
-          },
+          headers: { "Content-Type": "application/json", "X-App-Secret": sec },
           body: JSON.stringify({
             emails: document.getElementById("emails").value,
-            cookies_json: document.getElementById("cookiesJson").value,
-            dry_run: document.getElementById("dryRun").checked,
-            keep_warm: document.getElementById("keepWarm").checked
+            dry_run: document.getElementById("dryRun").checked
           })
         });
-        out.textContent = JSON.stringify(await res.json(), null, 2);
+        const data = await res.json();
+        outputEl.textContent = JSON.stringify(data, null, 2);
+        if (res.ok) {
+          updateBadges(data);
+          refreshJobs();
+        }
       } catch (err) {
-        out.textContent = "Request failed: " + err.message;
-      } finally {
-        setBusy(false);
+        outputEl.textContent = err.message;
       }
     });
 
-    warmBtn.addEventListener("click", async () => {
-      setBusy(true, "جاري فتح كروم وتحميل كانفا للسكون...");
+    document.getElementById("saveCookiesBtn").addEventListener("click", async () => {
+      const sec = secretEl.value.trim();
+      cookieOutEl.hidden = false;
+      cookieOutEl.textContent = "جاري حفظ الكوكيز...";
       try {
-        const res = await fetch("/api/warm", {
+        const res = await fetch("/api/cookies", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-App-Secret": document.getElementById("secret").value
-          },
+          headers: { "Content-Type": "application/json", "X-App-Secret": sec },
           body: JSON.stringify({ cookies_json: document.getElementById("cookiesJson").value })
         });
-        out.textContent = JSON.stringify(await res.json(), null, 2);
+        cookieOutEl.textContent = JSON.stringify(await res.json(), null, 2);
+        refreshJobs();
       } catch (err) {
-        out.textContent = "Request failed: " + err.message;
-      } finally {
-        setBusy(false);
+        cookieOutEl.textContent = err.message;
       }
     });
 
-    statusBtn.addEventListener("click", async () => {
-      setBusy(true, "جاري فحص الحالة...");
-      try {
-        const res = await fetch("/api/status", {
-          headers: { "X-App-Secret": document.getElementById("secret").value }
-        });
-        out.textContent = JSON.stringify(await res.json(), null, 2);
-      } catch (err) {
-        out.textContent = "Request failed: " + err.message;
-      } finally {
-        setBusy(false);
-      }
-    });
+    if (secretEl.value.trim()) refreshJobs();
+    setInterval(refreshJobs, 6000);
   </script>
 </body>
 </html>

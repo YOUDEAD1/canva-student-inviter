@@ -1,25 +1,14 @@
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    DISPLAY=:99 \
-    CANVA_BROWSER_ENGINE="chromium" \
-    CANVA_BROWSER_CHANNEL="chrome" \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    xvfb \
-    xauth \
-    && rm -rf /var/lib/apt/lists/*
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt gunicorn==23.0.0 \
-    && playwright install chrome --with-deps
+COPY requirements-render.txt .
+RUN pip install --no-cache-dir -r requirements-render.txt
 
 COPY . .
-RUN chmod +x /app/docker-entrypoint.sh
 
 EXPOSE 10000
-ENTRYPOINT ["/app/docker-entrypoint.sh"]
+CMD ["sh", "-c", "exec gunicorn server:app --bind 0.0.0.0:${PORT:-10000} --workers 1 --threads 4 --timeout 60"]

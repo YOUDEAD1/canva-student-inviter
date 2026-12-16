@@ -9,11 +9,5 @@ services:
         generateValue: true
       - key: CANVA_COOKIES_JSON
         sync: false
-      - key: CANVA_BROWSER_ENGINE
-        value: "chromium"
-      - key: CANVA_BROWSER_CHANNEL
-        value: "chrome"
-      - key: CANVA_WARM_ON_BOOT
-        value: "0"
-      - key: DISPLAY
-        value: ":99"
+      - key: QUEUE_DB_PATH
+        value: "queue.db"

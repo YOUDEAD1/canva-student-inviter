@@ -1,6 +1,8 @@
 .env
 canva_chrome_profile/
 logs/
+*.db
+*.db-journal
 *.csv
 *.jsonl
 *.url

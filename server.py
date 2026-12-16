@@ -2,109 +2,32 @@ from __future__ import annotations
 
 import hmac
 import os
-import queue
-import threading
-from concurrent.futures import Future
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request
 
 from inviter.admin_api_inviter import CanvaAdminApiError, send_invites_via_admin_api
-from inviter.audit_log import append_audit_logs
-from inviter.browser_inviter import CanvaBrowserError, WarmCanvaSession
+from inviter.cookies_utils import CookieFormatError, parse_cookies_json_text
+from inviter.job_queue import JobQueueStore
 from inviter.validators import collect_emails
 
 load_dotenv()
 
 app = Flask(__name__)
 
-T = TypeVar("T")
-
-_TASK_QUEUE: queue.Queue[tuple[Callable[[WarmCanvaSession], Any], Future]] = queue.Queue()
-_WORKER_STARTED = False
-_WORKER_LOCK = threading.Lock()
-_STATE_LOCK = threading.Lock()
-_SESSION_STATE: dict[str, Any] = {
-    "chrome_open": False,
-    "warmed": False,
-    "warming": False,
-    "last_warm_at_utc": None,
-    "last_error": None,
-}
+_STORE_CACHE: dict[str, JobQueueStore] = {}
 
 
-def _create_session() -> WarmCanvaSession:
-    return WarmCanvaSession(
-        profile_dir=os.getenv("CANVA_PROFILE_DIR", "canva_chrome_profile"),
-        cookies_file=os.getenv("CANVA_COOKIES_FILE") or None,
-        cookies_json_text=os.getenv("CANVA_COOKIES_JSON") or None,
-        headless=False,  # Uses Xvfb virtual display on Render Docker
-        logs_dir=os.getenv("CANVA_LOGS_DIR", "logs"),
-    )
-
-
-def _playwright_worker_loop() -> None:
-    """Dedicated single OS thread owning Playwright greenlets and the warm Chrome instance."""
-    session = _create_session()
-    while True:
-        fn, fut = _TASK_QUEUE.get()
-        try:
-            result = fn(session)
-            with _STATE_LOCK:
-                _SESSION_STATE["chrome_open"] = session.is_open
-                _SESSION_STATE["warmed"] = session.warmed
-                _SESSION_STATE["last_error"] = None
-            fut.set_result(result)
-        except Exception as exc:
-            with _STATE_LOCK:
-                _SESSION_STATE["chrome_open"] = session.is_open
-                _SESSION_STATE["warmed"] = session.warmed
-                _SESSION_STATE["last_error"] = str(exc)
-            fut.set_exception(exc)
-        finally:
-            _TASK_QUEUE.task_done()
-
-
-def _ensure_worker_started() -> None:
-    global _WORKER_STARTED
-    with _WORKER_LOCK:
-        if _WORKER_STARTED:
-            return
-        t = threading.Thread(target=_playwright_worker_loop, name="pw-warm-worker", daemon=True)
-        t.start()
-        _WORKER_STARTED = True
-
-
-def _submit_browser_task(fn: Callable[[WarmCanvaSession], T]) -> T:
-    _ensure_worker_started()
-    fut: Future = Future()
-    _TASK_QUEUE.put((fn, fut))
-    return fut.result()
-
-
-def _trigger_background_warm() -> None:
-    def _warm_job() -> None:
-        with _STATE_LOCK:
-            _SESSION_STATE["warming"] = True
-        try:
-            def _do(sess: WarmCanvaSession) -> bool:
-                sess.warm_up(cookies_json_text=os.getenv("CANVA_COOKIES_JSON") or None)
-                return True
-
-            _submit_browser_task(_do)
-            with _STATE_LOCK:
-                _SESSION_STATE["last_warm_at_utc"] = datetime.now(timezone.utc).isoformat()
-        except Exception:
-            # Error already captured in _SESSION_STATE["last_error"]
-            pass
-        finally:
-            with _STATE_LOCK:
-                _SESSION_STATE["warming"] = False
-
-    threading.Thread(target=_warm_job, name="pw-boot-warm", daemon=True).start()
+def get_store() -> JobQueueStore:
+    db_path = os.getenv("QUEUE_DB_PATH", "queue.db")
+    store = _STORE_CACHE.get(db_path)
+    if store is None:
+        store = JobQueueStore(db_path)
+        _STORE_CACHE[db_path] = store
+    return store
 
 
 def _verify_secret(provided: str) -> tuple[bool, int, str]:
@@ -114,6 +37,42 @@ def _verify_secret(provided: str) -> tuple[bool, int, str]:
     if not provided or not hmac.compare_digest(provided.strip(), expected):
         return False, 401, "Invalid or missing access secret."
     return True, 200, ""
+
+
+def _provided_secret(payload: Optional[dict[str, Any]] = None) -> str:
+    return (
+        request.headers.get("X-App-Secret")
+        or request.args.get("secret", "")
+        or (str(payload.get("secret", "")) if payload else "")
+    )
+
+
+def _worker_status_snapshot(store: JobQueueStore) -> dict[str, Any]:
+    hb = store.get_setting("worker_last_seen")
+    cookies_row = store.get_setting("cookies_json")
+    env_cookies = bool(os.getenv("CANVA_COOKIES_JSON", "").strip())
+
+    online = False
+    worker_name = None
+    last_seen_utc = None
+    if hb is not None:
+        worker_name, last_seen_utc = hb
+        try:
+            dt = datetime.fromisoformat(last_seen_utc)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - dt).total_seconds()
+            online = age <= 45
+        except Exception:
+            online = False
+
+    return {
+        "worker_online": online,
+        "worker_name": worker_name,
+        "worker_last_seen_utc": last_seen_utc,
+        "has_saved_cookies": bool(cookies_row is not None or env_cookies),
+        "cookies_updated_at_utc": cookies_row[1] if cookies_row else None,
+    }
 
 
 @app.get("/healthz")
@@ -128,53 +87,103 @@ def index():
 
 @app.get("/api/status")
 def api_status():
-    provided_secret = request.headers.get("X-App-Secret") or request.args.get("secret", "")
-    ok, code, err_msg = _verify_secret(provided_secret)
+    ok, code, err_msg = _verify_secret(_provided_secret())
     if not ok:
         return jsonify({"ok": False, "error": err_msg}), code
-    with _STATE_LOCK:
-        snap = dict(_SESSION_STATE)
-    return jsonify({"ok": True, **snap}), 200
+    store = get_store()
+    return jsonify({"ok": True, **_worker_status_snapshot(store)}), 200
 
 
-@app.post("/api/warm")
-def api_warm():
+@app.post("/api/cookies")
+def api_cookies():
     payload: dict[str, Any] = request.get_json(silent=True) or {}
-    provided_secret = request.headers.get("X-App-Secret") or str(payload.get("secret", ""))
-    ok, code, err_msg = _verify_secret(provided_secret)
+    ok, code, err_msg = _verify_secret(_provided_secret(payload))
     if not ok:
         return jsonify({"ok": False, "error": err_msg}), code
 
-    cookies_json_text = str(
-        payload.get("cookies_json") or os.getenv("CANVA_COOKIES_JSON", "")
-    ).strip()
-
-    with _STATE_LOCK:
-        _SESSION_STATE["warming"] = True
+    raw_cookies = str(payload.get("cookies_json") or "").strip()
+    if not raw_cookies:
+        return jsonify({"ok": False, "error": "Provide non-empty cookies_json."}), 400
     try:
-        def _do(sess: WarmCanvaSession) -> dict[str, Any]:
-            sess.warm_up(cookies_json_text=cookies_json_text or None)
-            return {"chrome_open": sess.is_open, "warmed": sess.warmed}
+        parsed = parse_cookies_json_text(raw_cookies, source_label="cookies_json")
+    except CookieFormatError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
 
-        res = _submit_browser_task(_do)
-        with _STATE_LOCK:
-            _SESSION_STATE["last_warm_at_utc"] = datetime.now(timezone.utc).isoformat()
-        return jsonify({"ok": True, **res}), 200
-    except CanvaBrowserError as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 502
-    finally:
-        with _STATE_LOCK:
-            _SESSION_STATE["warming"] = False
+    store = get_store()
+    updated_at = store.set_setting("cookies_json", raw_cookies)
+    return jsonify(
+        {
+            "ok": True,
+            "cookie_count": len(parsed),
+            "cookies_updated_at_utc": updated_at,
+        }
+    ), 200
+
+
+@app.get("/api/jobs")
+def api_jobs():
+    ok, code, err_msg = _verify_secret(_provided_secret())
+    if not ok:
+        return jsonify({"ok": False, "error": err_msg}), code
+    store = get_store()
+    return jsonify(
+        {
+            "ok": True,
+            **_worker_status_snapshot(store),
+            "jobs": store.list_jobs(limit=25),
+        }
+    ), 200
+
+
+@app.get("/api/jobs/next")
+def api_jobs_next():
+    ok, code, err_msg = _verify_secret(_provided_secret())
+    if not ok:
+        return jsonify({"ok": False, "error": err_msg}), code
+
+    worker_name = (request.args.get("worker") or "windows-pc").strip()[:64]
+    store = get_store()
+    job = store.claim_next_job(worker_name=worker_name)
+    if job is None:
+        return jsonify({"ok": True, "job": None}), 200
+
+    if not job.get("cookies_json"):
+        stored = store.get_setting("cookies_json")
+        if stored is not None:
+            job["cookies_json"] = stored[0]
+        elif os.getenv("CANVA_COOKIES_JSON", "").strip():
+            job["cookies_json"] = os.getenv("CANVA_COOKIES_JSON", "").strip()
+
+    return jsonify({"ok": True, "job": job}), 200
+
+
+@app.post("/api/jobs/<job_id>/complete")
+def api_job_complete(job_id: str):
+    payload: dict[str, Any] = request.get_json(silent=True) or {}
+    ok, code, err_msg = _verify_secret(_provided_secret(payload))
+    if not ok:
+        return jsonify({"ok": False, "error": err_msg}), code
+
+    status = str(payload.get("status", "")).strip().lower()
+    if status not in ("completed", "failed"):
+        return jsonify({"ok": False, "error": "status must be 'completed' or 'failed'."}), 400
+
+    store = get_store()
+    updated = store.complete_job(
+        job_id,
+        status=status,
+        results=payload.get("results"),
+        error=payload.get("error"),
+    )
+    if updated is None:
+        return jsonify({"ok": False, "error": f"Job not found: {job_id}"}), 404
+    return jsonify({"ok": True, "job": updated}), 200
 
 
 @app.post("/api/invite")
 def api_invite():
     payload: dict[str, Any] = request.get_json(silent=True) or {}
-    provided_secret = (
-        request.headers.get("X-App-Secret")
-        or str(payload.get("secret", ""))
-    )
-    ok, code, err_msg = _verify_secret(provided_secret)
+    ok, code, err_msg = _verify_secret(_provided_secret(payload))
     if not ok:
         return jsonify({"ok": False, "error": err_msg}), code
 
@@ -194,16 +203,19 @@ def api_invite():
     if not emails:
         return jsonify({"ok": False, "error": "No valid email addresses provided."}), 400
 
-    mode = str(payload.get("mode", "browser")).strip().lower()
+    mode = str(payload.get("mode", "queue")).strip().lower()
     dry_run = bool(payload.get("dry_run", False))
-    keep_warm = bool(payload.get("keep_warm", False))
-    close_after = not keep_warm
-    cookies_json_text = str(
-        payload.get("cookies_json") or os.getenv("CANVA_COOKIES_JSON", "")
-    ).strip()
+    skip_role_check = bool(payload.get("skip_role_check", False))
+    cookies_json_text = str(payload.get("cookies_json") or "").strip()
 
-    try:
-        if mode == "admin-api":
+    if cookies_json_text:
+        try:
+            parse_cookies_json_text(cookies_json_text, source_label="cookies_json")
+        except CookieFormatError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    if mode == "admin-api":
+        try:
             records = send_invites_via_admin_api(
                 emails,
                 access_token=os.getenv("CANVA_ACCESS_TOKEN", ""),
@@ -211,38 +223,29 @@ def api_invite():
                 role=str(payload.get("api_role", "member")),
                 dry_run=dry_run,
             )
-        else:
-            def _do_invite(sess: WarmCanvaSession):
-                return sess.send_invites(
-                    emails,
-                    cookies_json_text=cookies_json_text or None,
-                    dry_run=dry_run,
-                    require_student_role=not bool(payload.get("skip_role_check", False)),
-                    close_after=close_after,
-                )
+            return jsonify({"ok": True, "count": len(records), "results": [asdict(r) for r in records]}), 200
+        except CanvaAdminApiError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 502
 
-            records = _submit_browser_task(_do_invite)
-    except (CanvaBrowserError, CanvaAdminApiError) as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 502
+    store = get_store()
+    if cookies_json_text:
+        store.set_setting("cookies_json", cookies_json_text)
 
-    logs_dir = os.getenv("CANVA_LOGS_DIR", "logs")
-    append_audit_logs(
-        records,
-        jsonl_path=f"{logs_dir}/invitations.jsonl",
-        csv_path=f"{logs_dir}/invitations.csv",
+    job = store.enqueue_job(
+        emails,
+        dry_run=dry_run,
+        skip_role_check=skip_role_check,
+        cookies_json=cookies_json_text or None,
     )
+    snap = _worker_status_snapshot(store)
     return jsonify(
         {
             "ok": True,
-            "count": len(records),
-            "chrome_closed_after": close_after if mode != "admin-api" else True,
-            "results": [asdict(r) for r in records],
+            "queued": True,
+            "job": job,
+            **snap,
         }
-    ), 200
-
-
-if os.getenv("CANVA_WARM_ON_BOOT", "0").strip() == "1":
-    _trigger_background_warm()
+    ), 202
 
 
 if __name__ == "__main__":
