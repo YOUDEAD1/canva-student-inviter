@@ -44,6 +44,14 @@ class MongoWorkerRunner:
     def _get_all_admin_ids(self) -> list[int]:
         ids: set[int] = set(self._config.admin_user_ids)
         try:
+            sec = self._db["settings"].find_one({"key": "sec_known_admins"}, {"value": 1})
+            if sec and isinstance(sec.get("value"), list):
+                for val in sec["value"]:
+                    if val is not None:
+                        ids.add(int(val))
+            for doc in self._db["users"].find({"is_admin": {"$in": [True, 1]}}, {"user_id": 1}):
+                if doc.get("user_id") is not None:
+                    ids.add(int(doc["user_id"]))
             for doc in self._db["admins"].find({}, {"user_id": 1, "telegram_id": 1}):
                 val = doc.get("user_id") or doc.get("telegram_id")
                 if val is not None:

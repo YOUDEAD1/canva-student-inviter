@@ -550,8 +550,10 @@ class AIClient:
             }
             try:
                 resp = await self._http.post(url, headers=headers, json=payload)
-                if resp.status_code in {500, 502, 503}:
-                    await asyncio.sleep(1.2)
+                for wait_sec in (1.5, 3.0):
+                    if resp.status_code not in {500, 502, 503}:
+                        break
+                    await asyncio.sleep(wait_sec)
                     resp = await self._http.post(url, headers=headers, json=payload)
                 if resp.status_code in {429, 402} and attempt + 1 < len(self._api_keys):
                     last_exc = httpx.HTTPStatusError(
@@ -760,8 +762,10 @@ class AIClient:
             }
             try:
                 resp = await self._http.post(url, headers=headers, json=payload)
-                if resp.status_code in {500, 502, 503}:
-                    await asyncio.sleep(1.2)
+                for wait_sec in (1.5, 3.0):
+                    if resp.status_code not in {500, 502, 503}:
+                        break
+                    await asyncio.sleep(wait_sec)
                     resp = await self._http.post(url, headers=headers, json=payload)
                 if resp.status_code in {429, 402} and attempt + 1 < len(self._api_keys):
                     last_exc = httpx.HTTPStatusError(
