@@ -29,6 +29,34 @@ class AIClientError(RuntimeError):
     """Raised when the AI provider returns an invalid or failed response."""
 
 
+def _detect_customer_language(history: Sequence[ChatMessage]) -> str:
+    """Detect the language/script of the customer's latest message(s) to enforce matching reply language."""
+    user_texts = [m.content for m in reversed(history) if m.role == "user" and m.content.strip()]
+    sample = " ".join(user_texts[:2]).strip()
+    if not sample:
+        return "the same language as the customer"
+    if re.search(r"[\u0600-\u06FF]", sample):
+        return "Arabic"
+    if re.search(r"[\u0400-\u04FF]", sample):
+        return "Russian"
+    if re.search(r"[\u4E00-\u9FFF]", sample):
+        return "Chinese"
+    if re.search(r"[\u0900-\u097F]", sample):
+        return "Hindi"
+    lowered = f" {sample.lower()} "
+    if any(w in lowered for w in (" bonjour ", " merci ", " salut ", " problème ", " compte ")):
+        return "French"
+    if any(w in lowered for w in (" hola ", " gracias ", " cuenta ", " problema ")):
+        return "Spanish"
+    if any(w in lowered for w in (" merhaba ", " teşekkür", " hesap ", " sorun ")):
+        return "Turkish"
+    if any(w in lowered for w in (" halo ", " terima kasih ", " akun ", " masalah ")):
+        return "Indonesian"
+    if re.search(r"[A-Za-z]", sample):
+        return "English"
+    return "the same language as the customer"
+
+
 def parse_ai_response(raw_text: str) -> AIReply:
     """Strip internal escalation marker and any leaked tool-call tags."""
     cleaned = re.sub(r"<call:[^>]+/>", "", raw_text, flags=re.DOTALL).strip()
@@ -228,9 +256,14 @@ class AIClient:
             for m in history
             if not (m.role == "assistant" and m.content.strip().lower() in stale_phrases)
         ] or list(history)
+        target_lang = _detect_customer_language(cleaned_history)
         system_prompt = self._build_system_prompt(customer_name, learned_style)
         if complaint_time_iso:
             system_prompt += f"\n\n[معلومة زمنية: وقت أول رسالة شكوى حالية من العميل = {complaint_time_iso}]"
+        system_prompt += (
+            f"\n\n[MANDATORY LANGUAGE RULE: The customer is writing in {target_lang}. "
+            f"You MUST write your ENTIRE response in {target_lang} ONLY, translating any Arabic store knowledge into {target_lang}.]"
+        )
         if self._provider == "openai_compatible":
             raw = await self._run_openai_with_tools(
                 system_prompt,
