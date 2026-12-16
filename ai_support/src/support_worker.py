@@ -238,6 +238,7 @@ class SupportWorker:
                     "text": (msg.message or "")[:400],
                 }
             )
+        results.extend(self._storage.search_supplier_files(cleaned, limit=5))
         return results
 
     async def send_manual_reply(self, user_id: int, text: str) -> None:
@@ -254,6 +255,28 @@ class SupportWorker:
         if not isinstance(chat_id, int) or chat_id <= 0 or chat_id == self._self_id:
             return
         text = (event.message.message or "").strip()
+        if event.message.document:
+            try:
+                doc = event.message.document
+                fname = ""
+                for attr in getattr(doc, "attributes", []) or []:
+                    if hasattr(attr, "file_name") and attr.file_name:
+                        fname = str(attr.file_name)
+                if (fname.lower().endswith(".txt") or getattr(doc, "mime_type", "") == "text/plain") and getattr(doc, "size", 0) <= 256 * 1024:
+                    raw_txt = await event.message.download_media(bytes)
+                    if isinstance(raw_txt, (bytes, bytearray)):
+                        decoded = bytes(raw_txt).decode("utf-8", errors="replace")
+                        self._storage.index_supplier_file(
+                            chat_id=user_id,
+                            username=username,
+                            name=full_name,
+                            file_name=fname or "supplier.txt",
+                            content=decoded,
+                            tg_msg_id=event.message.id,
+                        )
+            except Exception as exc:
+                logger.warning("Failed to index .txt file from %s: %s", user_id, exc)
+
         if not text:
             return
         existing = self._pending_tasks.get(chat_id)
@@ -285,6 +308,50 @@ class SupportWorker:
                     self._pending_images[user_id] = (b64, "image/jpeg")
             except Exception as exc:
                 logger.warning("Failed to download incoming photo from %s: %s", user_id, exc)
+
+        if event.message.document:
+            try:
+                doc = event.message.document
+                fname = ""
+                for attr in getattr(doc, "attributes", []) or []:
+                    if hasattr(attr, "file_name") and attr.file_name:
+                        fname = str(attr.file_name)
+                if (fname.lower().endswith(".txt") or getattr(doc, "mime_type", "") == "text/plain") and getattr(doc, "size", 0) <= 256 * 1024:
+                    raw_txt = await event.message.download_media(bytes)
+                    if isinstance(raw_txt, (bytes, bytearray)):
+                        decoded = bytes(raw_txt).decode("utf-8", errors="replace")
+                        self._storage.index_supplier_file(
+                            chat_id=user_id,
+                            username=username,
+                            name=full_name,
+                            file_name=fname or "supplier.txt",
+                            content=decoded,
+                            tg_msg_id=event.message.id,
+                        )
+            except Exception as exc:
+                logger.warning("Failed to index .txt file from %s: %s", user_id, exc)
+
+        if event.message.document:
+            try:
+                doc = event.message.document
+                fname = ""
+                for attr in getattr(doc, "attributes", []) or []:
+                    if hasattr(attr, "file_name") and attr.file_name:
+                        fname = str(attr.file_name)
+                if (fname.lower().endswith(".txt") or getattr(doc, "mime_type", "") == "text/plain") and getattr(doc, "size", 0) <= 256 * 1024:
+                    raw_txt = await event.message.download_media(bytes)
+                    if isinstance(raw_txt, (bytes, bytearray)):
+                        decoded = bytes(raw_txt).decode("utf-8", errors="replace")
+                        self._storage.index_supplier_file(
+                            chat_id=user_id,
+                            username=username,
+                            name=full_name,
+                            file_name=fname or "supplier.txt",
+                            content=decoded,
+                            tg_msg_id=event.message.id,
+                        )
+            except Exception as exc:
+                logger.warning("Failed to index .txt file from %s: %s", user_id, exc)
 
         if not text:
             if event.message.media:

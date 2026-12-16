@@ -41,14 +41,30 @@ class MongoWorkerRunner:
         self._active_session: str = ""
         self._running = False
 
-    async def _notify_admins(self, text: str) -> None:
+    def _get_all_admin_ids(self) -> list[int]:
+        ids: set[int] = set(self._config.admin_user_ids)
+        try:
+            for doc in self._db["admins"].find({}, {"user_id": 1, "telegram_id": 1}):
+                val = doc.get("user_id") or doc.get("telegram_id")
+                if val is not None:
+                    ids.add(int(val))
+        except Exception as exc:
+            logger.warning("Failed to load admins from MongoDB: %s", exc)
+        return sorted(ids)
+
+    async def _notify_admins(self, text: str, reply_markup: dict | None = None) -> None:
         url = f"https://api.telegram.org/bot{self._config.tg_bot_token}/sendMessage"
-        for admin_id in self._config.admin_user_ids:
+        admin_ids = await asyncio.to_thread(self._get_all_admin_ids)
+        for admin_id in admin_ids:
             try:
-                await self._http.post(
-                    url,
-                    json={"chat_id": admin_id, "text": text, "parse_mode": "Markdown"},
-                )
+                payload: dict = {
+                    "chat_id": admin_id,
+                    "text": text,
+                    "parse_mode": "Markdown",
+                }
+                if reply_markup is not None:
+                    payload["reply_markup"] = reply_markup
+                await self._http.post(url, json=payload)
             except Exception as exc:
                 logger.warning("Failed to notify admin %s via Bot API: %s", admin_id, exc)
 
@@ -64,7 +80,15 @@ class MongoWorkerRunner:
             f"*آخر رسالة من العميل:*\n{user_text}\n\n"
             f"*رد البوت:*\n{ai_reply}"
         )
-        await self._notify_admins(msg)
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "👤 ملف العميل / الشحن", "callback_data": f"ad_u_det_{customer.user_id}"},
+                    {"text": "⏸ إيقاف الرد لهذا العميل", "callback_data": f"ad_aisup_pause_{customer.user_id}"},
+                ]
+            ]
+        }
+        await self._notify_admins(msg, reply_markup=markup)
 
     def _read_remote_config(self) -> dict:
         doc = self._db["ai_support_config"].find_one({"_id": "main"})
@@ -153,6 +177,23 @@ class MongoWorkerRunner:
                 lambda: self._db["ai_support_config"].update_one(
                     {"_id": "main"},
                     {"$set": {"search_query": "", "search_results": matches}},
+                )
+            )
+
+        # 6. Handle queued outbound messages (e.g. supplier claims / customer corrections)
+        pending_sends = cfg.get("pending_sends") or []
+        if pending_sends and self._worker.is_connected:
+            for item in pending_sends:
+                try:
+                    target_id = int(item.get("target_id"))
+                    msg_text = str(item.get("text") or "").strip()
+                    if target_id and msg_text:
+                        await self._worker.send_manual_reply(target_id, msg_text)
+                except Exception as exc:
+                    logger.warning("Failed pending_send %s: %s", item, exc)
+            await asyncio.to_thread(
+                lambda: self._db["ai_support_config"].update_one(
+                    {"_id": "main"}, {"$set": {"pending_sends": []}}
                 )
             )
 

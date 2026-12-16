@@ -404,6 +404,62 @@ class SupportStorage:
             for row in rows
         ]
 
+    def index_supplier_file(
+        self,
+        chat_id: int,
+        username: str,
+        name: str,
+        file_name: str,
+        content: str,
+        tg_msg_id: int,
+    ) -> None:
+        if self._mongo_db is None or not content.strip():
+            return
+        try:
+            self._mongo_db["ai_supplier_files"].update_one(
+                {"chat_id": chat_id, "tg_msg_id": tg_msg_id},
+                {
+                    "$set": {
+                        "chat_id": chat_id,
+                        "username": username,
+                        "name": name,
+                        "file_name": file_name,
+                        "content": content[:200_000],
+                        "updated_at": self._now_iso(),
+                    }
+                },
+                upsert=True,
+            )
+        except Exception:
+            pass
+
+    def search_supplier_files(self, query: str, limit: int = 5) -> list[dict]:
+        if self._mongo_db is None or not query.strip():
+            return []
+        try:
+            import re
+            rx = {"$regex": re.escape(query.strip()), "$options": "i"}
+            out = []
+            for doc in self._mongo_db["ai_supplier_files"].find({"content": rx}).limit(limit):
+                text = str(doc.get("content") or "")
+                idx = text.lower().find(query.strip().lower())
+                start = max(0, idx - 120)
+                snippet = text[start : start + 350]
+                out.append(
+                    {
+                        "source": f"txt_file:{doc.get('file_name','')}",
+                        "chat_id": doc.get("chat_id"),
+                        "username": f"@{doc['username']}" if doc.get("username") else "",
+                        "name": doc.get("name") or "",
+                        "outgoing": False,
+                        "date": doc.get("updated_at") or "",
+                        "text": snippet,
+                    }
+                )
+            return out
+        except Exception:
+            return []
+
     def get_stats(self) -> dict[str, int]:
         customers_count = self._conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
         messages_count = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
