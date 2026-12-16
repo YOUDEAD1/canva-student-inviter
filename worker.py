@@ -27,10 +27,11 @@ def _setup_logging(log_file: Path) -> logging.Logger:
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
         fh = logging.FileHandler(log_file, encoding="utf-8")
         fh.setFormatter(fmt)
-        sh = logging.StreamHandler(sys.stdout)
-        sh.setFormatter(fmt)
         logger.addHandler(fh)
-        logger.addHandler(sh)
+        if sys.stdout is not None:
+            sh = logging.StreamHandler(sys.stdout)
+            sh.setFormatter(fmt)
+            logger.addHandler(sh)
     return logger
 
 
@@ -189,6 +190,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         except KeyboardInterrupt:
             logger.info("Worker stopped by user.")
             return 0
+        except Exception as exc:
+            logger.exception("Unexpected worker cycle error (will retry): %s", exc)
+            if args.once:
+                return 2
+            time.sleep(max(10, args.interval))
 
 
 if __name__ == "__main__":
