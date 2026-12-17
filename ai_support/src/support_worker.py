@@ -167,6 +167,10 @@ class SupportWorker:
             ):
                 if msg is None:
                     continue
+                if msg.document:
+                    await self._maybe_index_document(
+                        msg, entity.id, entity.username or "", full_name
+                    )
                 text = (msg.message or "").strip()
                 if not text:
                     continue
@@ -216,14 +220,101 @@ class SupportWorker:
             "backlog_replied": backlog_replied,
         }
 
+    async def _maybe_index_document(
+        self, msg: Any, chat_id: int, username: str = "", full_name: str = ""
+    ) -> str:
+        """Download and index a small text/csv/log/json document from Telegram into storage."""
+        if msg is None or not getattr(msg, "document", None):
+            return ""
+        try:
+            doc = msg.document
+            fname = ""
+            for attr in getattr(doc, "attributes", []) or []:
+                if hasattr(attr, "file_name") and attr.file_name:
+                    fname = str(attr.file_name)
+            mime = str(getattr(doc, "mime_type", "") or "").lower()
+            is_text_ext = fname.lower().endswith((".txt", ".csv", ".log", ".json"))
+            if not (is_text_ext or mime.startswith("text/")):
+                return ""
+            if getattr(doc, "size", 0) > 512 * 1024:
+                return ""
+            raw_txt = await msg.download_media(bytes)
+            if not isinstance(raw_txt, (bytes, bytearray)):
+                return ""
+            decoded = bytes(raw_txt).decode("utf-8", errors="replace")
+            self._storage.index_supplier_file(
+                chat_id=chat_id,
+                username=username,
+                name=full_name or str(chat_id),
+                file_name=fname or "supplier.txt",
+                content=decoded,
+                tg_msg_id=msg.id,
+            )
+            return decoded
+        except Exception as exc:
+            logger.warning("Failed to index document from %s: %s", chat_id, exc)
+            return ""
+
     async def search_telegram_messages(self, query: str, limit: int = 10) -> list[dict]:
-        """Search globally across all 1000+ Telegram dialogs on the connected support account."""
+        """Search globally across all 1000+ Telegram dialogs or fetch files from a specific chat."""
         if not self.is_connected or self._client is None:
             return []
         cleaned = query.strip()
         if not cleaned:
             return []
-        results: list[dict] = []
+
+        if cleaned.startswith("__FETCH_CHAT__:"):
+            target_raw = cleaned[len("__FETCH_CHAT__:") :].strip()
+            target: int | str = int(target_raw) if target_raw.lstrip("-").isdigit() else target_raw.lstrip("@")
+            results: list[dict] = []
+            try:
+                entity = await self._client.get_entity(target)
+                cid = int(getattr(entity, "id", 0) or (target if isinstance(target, int) else 0))
+                uname = getattr(entity, "username", "") or ""
+                title = (
+                    getattr(entity, "title", None)
+                    or " ".join(
+                        p for p in (getattr(entity, "first_name", ""), getattr(entity, "last_name", "")) if p
+                    ).strip()
+                )
+                async for msg in self._client.iter_messages(entity, limit=20):
+                    if msg is None:
+                        continue
+                    file_content = ""
+                    file_name = ""
+                    if msg.document:
+                        file_content = await self._maybe_index_document(msg, cid, uname, title)
+                        for attr in getattr(msg.document, "attributes", []) or []:
+                            if hasattr(attr, "file_name") and attr.file_name:
+                                file_name = str(attr.file_name)
+                    if file_content:
+                        lines = [ln for ln in file_content.splitlines() if ln.strip()]
+                        results.append(
+                            {
+                                "type": "file",
+                                "chat_id": cid,
+                                "username": f"@{uname}" if uname else "",
+                                "file_name": file_name or "file.txt",
+                                "line_count": len(lines),
+                                "content": file_content[:8000],
+                                "date": msg.date.isoformat() if msg.date else "",
+                            }
+                        )
+                    elif msg.message:
+                        results.append(
+                            {
+                                "type": "message",
+                                "chat_id": cid,
+                                "outgoing": bool(msg.out),
+                                "date": msg.date.isoformat() if msg.date else "",
+                                "text": msg.message[:400],
+                            }
+                        )
+            except Exception as exc:
+                results.append({"type": "error", "error": str(exc)})
+            return results
+
+        results = []
         async for msg in self._client.iter_messages(None, search=cleaned, limit=limit):
             if msg is None:
                 continue
@@ -236,6 +327,8 @@ class SupportWorker:
                     p for p in (getattr(chat, "first_name", ""), getattr(chat, "last_name", "")) if p
                 ).strip()
             )
+            if msg.document:
+                await self._maybe_index_document(msg, chat_id, username, title)
             results.append(
                 {
                     "chat_id": chat_id,
@@ -278,26 +371,7 @@ class SupportWorker:
         self._human_cooldown_until[chat_id] = asyncio.get_running_loop().time() + 180.0
         text = (event.message.message or "").strip()
         if event.message.document:
-            try:
-                doc = event.message.document
-                fname = ""
-                for attr in getattr(doc, "attributes", []) or []:
-                    if hasattr(attr, "file_name") and attr.file_name:
-                        fname = str(attr.file_name)
-                if (fname.lower().endswith(".txt") or getattr(doc, "mime_type", "") == "text/plain") and getattr(doc, "size", 0) <= 256 * 1024:
-                    raw_txt = await event.message.download_media(bytes)
-                    if isinstance(raw_txt, (bytes, bytearray)):
-                        decoded = bytes(raw_txt).decode("utf-8", errors="replace")
-                        self._storage.index_supplier_file(
-                            chat_id=chat_id,
-                            username="",
-                            name=str(chat_id),
-                            file_name=fname or "supplier.txt",
-                            content=decoded,
-                            tg_msg_id=event.message.id,
-                        )
-            except Exception as exc:
-                logger.warning("Failed to index .txt file from %s: %s", user_id, exc)
+            await self._maybe_index_document(event.message, chat_id)
 
         if not text:
             return
@@ -350,48 +424,7 @@ class SupportWorker:
                 logger.warning("Failed to download incoming photo from %s: %s", user_id, exc)
 
         if event.message.document:
-            try:
-                doc = event.message.document
-                fname = ""
-                for attr in getattr(doc, "attributes", []) or []:
-                    if hasattr(attr, "file_name") and attr.file_name:
-                        fname = str(attr.file_name)
-                if (fname.lower().endswith(".txt") or getattr(doc, "mime_type", "") == "text/plain") and getattr(doc, "size", 0) <= 256 * 1024:
-                    raw_txt = await event.message.download_media(bytes)
-                    if isinstance(raw_txt, (bytes, bytearray)):
-                        decoded = bytes(raw_txt).decode("utf-8", errors="replace")
-                        self._storage.index_supplier_file(
-                            chat_id=chat_id,
-                            username="",
-                            name=str(chat_id),
-                            file_name=fname or "supplier.txt",
-                            content=decoded,
-                            tg_msg_id=event.message.id,
-                        )
-            except Exception as exc:
-                logger.warning("Failed to index .txt file from %s: %s", user_id, exc)
-
-        if event.message.document:
-            try:
-                doc = event.message.document
-                fname = ""
-                for attr in getattr(doc, "attributes", []) or []:
-                    if hasattr(attr, "file_name") and attr.file_name:
-                        fname = str(attr.file_name)
-                if (fname.lower().endswith(".txt") or getattr(doc, "mime_type", "") == "text/plain") and getattr(doc, "size", 0) <= 256 * 1024:
-                    raw_txt = await event.message.download_media(bytes)
-                    if isinstance(raw_txt, (bytes, bytearray)):
-                        decoded = bytes(raw_txt).decode("utf-8", errors="replace")
-                        self._storage.index_supplier_file(
-                            chat_id=chat_id,
-                            username="",
-                            name=str(chat_id),
-                            file_name=fname or "supplier.txt",
-                            content=decoded,
-                            tg_msg_id=event.message.id,
-                        )
-            except Exception as exc:
-                logger.warning("Failed to index .txt file from %s: %s", user_id, exc)
+            await self._maybe_index_document(event.message, user_id, username, full_name)
 
         if not text:
             if event.message.media:
@@ -448,6 +481,8 @@ class SupportWorker:
             async for m in self._client.iter_messages(user_id, limit=25):
                 if m is None:
                     continue
+                if m.document:
+                    await self._maybe_index_document(m, user_id, customer.username or "", customer.full_name)
                 m_text = (m.message or "").strip()
                 if not m_text and m.media:
                     m_text = "[Customer sent an image/attachment]" if not m.out else "[Sent attachment]"
