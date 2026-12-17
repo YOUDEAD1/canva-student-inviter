@@ -69,9 +69,11 @@ class SupportWorker:
         """Connect with the given StringSession, verify authorization, and start listening."""
         await self.stop()
 
-        cleaned = session_string.strip()
+        cleaned = "".join(session_string.replace("\u2014", "--").replace("\u2013", "--").split())
         if not cleaned:
             raise SessionInvalidError("Empty session string")
+        if not cleaned.isascii():
+            raise SessionInvalidError("Session string contains non-ASCII characters; please copy the raw ASCII StringSession.")
 
         client = TelegramClient(
             StringSession(cleaned),
