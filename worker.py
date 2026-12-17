@@ -4,11 +4,13 @@ import argparse
 import logging
 import os
 import socket
+import subprocess
 import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -86,6 +88,45 @@ def process_one_job(
     )
 
     cdp_url = os.getenv("CANVA_CDP_URL", "").strip() or None
+    temp_chrome_proc: Optional[subprocess.Popen] = None
+
+    if cdp_url:
+        try:
+            requests.get(f"{cdp_url.rstrip('/')}/json/version", timeout=1.5)
+        except Exception:
+            chrome_exe = os.getenv(
+                "CANVA_CHROME_EXE",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            )
+            if Path(chrome_exe).exists():
+                parsed_cdp = urlparse(cdp_url)
+                cdp_port = parsed_cdp.port or 9222
+                prof = Path(profile_dir)
+                prof.mkdir(parents=True, exist_ok=True)
+                chrome_args = [
+                    chrome_exe,
+                    f"--remote-debugging-port={cdp_port}",
+                    f"--user-data-dir={prof}",
+                    "--window-size=800,600",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ]
+                if background_window:
+                    chrome_args.append("--window-position=-32000,-32000")
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                temp_chrome_proc = subprocess.Popen(
+                    chrome_args,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creation_flags,
+                )
+                for _ in range(16):
+                    time.sleep(0.5)
+                    try:
+                        if requests.get(f"{cdp_url.rstrip('/')}/json/version", timeout=1.0).status_code == 200:
+                            break
+                    except Exception:
+                        pass
 
     try:
         records = send_invites_via_chrome(
@@ -118,6 +159,17 @@ def process_one_job(
     except Exception as exc:
         logger.exception("Unexpected error on job %s", job_id)
         payload = {"status": "failed", "error": str(exc)}
+    finally:
+        if temp_chrome_proc is not None:
+            try:
+                temp_chrome_proc.terminate()
+                temp_chrome_proc.wait(timeout=5)
+            except Exception:
+                try:
+                    temp_chrome_proc.kill()
+                except Exception:
+                    pass
+            logger.info("Closed background Chrome after job %s.", job_id)
 
     done = http.post(
         f"{base}/api/jobs/{job_id}/complete",
