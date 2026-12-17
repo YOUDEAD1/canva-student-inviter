@@ -31,38 +31,61 @@ class AIClientError(RuntimeError):
     """Raised when the AI provider returns an invalid or failed response."""
 
 
+def _is_code_or_id_only(text: str) -> bool:
+    t = text.strip()
+    if not t:
+        return True
+    if " " not in t and (
+        t.isdigit()
+        or t.startswith(("0x", "ORD", "LS", "API_", "http://", "https://"))
+        or re.fullmatch(r"[A-Za-z0-9_\-:.@/]+", t) is not None
+        and (any(ch.isdigit() for ch in t) or len(t) >= 16 or t.isupper())
+    ):
+        return True
+    return False
+
+
 def _detect_customer_language(history: Sequence[ChatMessage]) -> str:
-    """Detect the language/script of the customer's latest real message(s) to enforce matching reply language."""
+    """Detect the language of the customer's latest natural-language message."""
     user_texts = [
-        m.content
+        m.content.strip()
         for m in reversed(history)
         if m.role == "user"
         and m.content.strip()
         and not m.content.strip().startswith("[")
     ]
-    sample = " ".join(user_texts[:2]).strip()
+    natural_texts = [t for t in user_texts if not _is_code_or_id_only(t)]
+    sample = natural_texts[0] if natural_texts else (user_texts[0] if user_texts else "")
     if not sample:
-        return "English (or the language of the previous messages in the chat)"
+        return "the exact same language as the customer's previous messages in the chat"
     if re.search(r"[\u0600-\u06FF]", sample):
         return "Arabic"
     if re.search(r"[\u0400-\u04FF]", sample):
-        return "Russian"
+        return "Russian (or the exact Cyrillic language used by the customer)"
     if re.search(r"[\u4E00-\u9FFF]", sample):
         return "Chinese"
     if re.search(r"[\u0900-\u097F]", sample):
         return "Hindi"
+    if re.search(r"[\uAC00-\uD7AF]", sample):
+        return "Korean"
+    if re.search(r"[\u3040-\u30FF]", sample):
+        return "Japanese"
     lowered = f" {sample.lower()} "
-    if any(w in lowered for w in (" bonjour ", " merci ", " salut ", " problème ", " compte ")):
+    if any(w in lowered for w in (" bonjour ", " merci ", " salut ", " problème ", " compte ", " je ", " veux ", " acheter ", " comment ", " pourquoi ")):
         return "French"
-    if any(w in lowered for w in (" hola ", " gracias ", " cuenta ", " problema ")):
+    if any(w in lowered for w in (" hola ", " gracias ", " cuenta ", " problema ", " quiero ", " comprar ", " cómo ", " por qué ")):
         return "Spanish"
-    if any(w in lowered for w in (" merhaba ", " teşekkür", " hesap ", " sorun ")):
+    if any(w in lowered for w in (" merhaba ", " teşekkür", " hesap ", " sorun ", " istiyorum ", " nasıl ", " neden ", " çalışmıyor ")) or re.search(r"[çğıöşüÇĞİÖŞÜ]", sample):
         return "Turkish"
-    if any(w in lowered for w in (" halo ", " terima kasih ", " akun ", " masalah ")):
+    if any(w in lowered for w in (" halo ", " terima kasih ", " akun ", " masalah ", " saya ", " mau ", " beli ", " bagaimana ")):
         return "Indonesian"
+    if any(w in lowered for w in (" hallo ", " danke ", " konto ", " ich ", " kaufen ", " warum ")) or re.search(r"[äöüßÄÖÜ]", sample):
+        return "German"
+    if any(w in lowered for w in (" olá ", " obrigado ", " conta ", " quero ", " comprar ", " não ")) or re.search(r"[ãõÃÕ]", sample):
+        return "Portuguese"
     if re.search(r"[A-Za-z]", sample):
-        return "English"
-    return "the same language as the customer"
+        return "the exact same language the customer wrote in (e.g., English if they wrote in English, or their exact Latin-script language)"
+    return "the exact same language as the customer's message"
 
 
 def redact_sensitive_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
@@ -344,8 +367,9 @@ class AIClient:
         if complaint_time_iso:
             system_prompt += f"\n\n[معلومة زمنية: وقت أول رسالة شكوى حالية من العميل = {complaint_time_iso}]"
         system_prompt += (
-            f"\n\n[MANDATORY LANGUAGE RULE: The customer is writing in {target_lang}. "
-            f"You MUST write your ENTIRE response in {target_lang} ONLY, translating any Arabic store knowledge into {target_lang}.]"
+            f"\n\n[MANDATORY LANGUAGE RULE: Reply ONLY in {target_lang}. "
+            "Match the customer's exact language and dialect/script. Never reply in Arabic just because store docs/prompts are in Arabic, "
+            "and never reply in English if the customer wrote in another language.]"
         )
         self._force_escalate = False
         if self._provider == "openai_compatible":
