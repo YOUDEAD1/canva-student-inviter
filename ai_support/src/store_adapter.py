@@ -31,6 +31,7 @@ class OrderRecord:
     delivered_credentials: str = ""
     verified: bool = True
     format_hint: str = ""
+    product_description: str = ""
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class StoreLookupResult:
                     "delivered_credentials": o.delivered_credentials,
                     "verified": o.verified,
                     "format_hint": o.format_hint,
+                    "product_description": o.product_description,
                 }
                 for o in self.orders
             ],
@@ -299,6 +301,10 @@ class StoreAdapter:
             if complaint_dt is not None:
                 expired_at_complaint = complaint_dt > exp_dt
 
+        clean_desc = re.sub(r"<tg-emoji[^>]*>.*?</tg-emoji>", "", desc or "")
+        clean_desc = re.sub(r"<[^>]+>", "", clean_desc)
+        clean_desc = re.sub(r"\n{3,}", "\n\n", clean_desc).strip()[:1200]
+
         return OrderRecord(
             order_id=order_id,
             customer_id=customer_id,
@@ -314,6 +320,7 @@ class StoreAdapter:
             delivered_credentials=delivered_credentials,
             verified=verified,
             format_hint=format_hint,
+            product_description=clean_desc,
         )
 
     @staticmethod
@@ -536,13 +543,25 @@ class StoreAdapter:
                     pname = str(doc.get("product_name") or doc.get("ext_product_id") or "")
                     ext_desc = ""
                     ext_pid = str(doc.get("ext_product_id") or "").strip()
+                    ep = None
                     if ext_pid and ObjectId.is_valid(ext_pid):
                         ep = db["ext_products"].find_one(
                             {"_id": ObjectId(ext_pid)},
                             {"desc_ar": 1, "desc_en": 1, "desc": 1},
                         )
-                        if ep:
-                            ext_desc = str(ep.get("desc_ar") or ep.get("desc_en") or ep.get("desc") or "")
+                    if ep is None and (ext_pid or pname):
+                        or_q: list[dict[str, Any]] = []
+                        if ext_pid:
+                            or_q.append({"ext_id": ext_pid})
+                        if pname:
+                            or_q.append({"name": pname})
+                        if or_q:
+                            ep = db["ext_products"].find_one(
+                                {"$or": or_q},
+                                {"desc_ar": 1, "desc_en": 1, "desc": 1},
+                            )
+                    if ep:
+                        ext_desc = str(ep.get("desc_ar") or ep.get("desc_en") or ep.get("desc") or "")
                     records.append(
                         self._build_order_record(
                             order_id=str(doc.get("order_id") or doc.get("ext_order_id") or doc.get("_id")),
@@ -640,11 +659,16 @@ class StoreAdapter:
                 ext_filt: dict[str, Any] = {"hidden": {"$ne": True}}
                 if query:
                     rx = {"$regex": re.escape(query), "$options": "i"}
-                    ext_filt["$or"] = [{"name": rx}, {"desc": rx}]
+                    ext_filt["$or"] = [{"name": rx}, {"desc": rx}, {"desc_ar": rx}, {"desc_en": rx}]
                 for ep in db["ext_products"].find(
                     ext_filt,
-                    {"ext_id": 1, "name": 1, "desc": 1, "sell_price": 1, "base_price": 1},
-                ).limit(10 - len(items)):
+                    {"ext_id": 1, "name": 1, "desc": 1, "desc_ar": 1, "desc_en": 1, "sell_price": 1, "base_price": 1, "stock": 1, "unlimited": 1},
+                ).limit(25):
+                    ep_unlimited = bool(ep.get("unlimited"))
+                    ep_stock = ep.get("stock")
+                    ep_in_stock = ep_unlimited or (int(ep_stock) > 0 if isinstance(ep_stock, (int, float)) else True)
+                    if only_in_stock and not ep_in_stock:
+                        continue
                     items.append(
                         {
                             "source": "ext_products",
@@ -653,13 +677,15 @@ class StoreAdapter:
                             "name_en": str(ep.get("name") or ""),
                             "price_usd": ep.get("sell_price"),
                             "internal_cost_usd": ep.get("base_price"),
-                            "in_stock": True,
-                            "stock_count": "api_on_demand",
+                            "in_stock": ep_in_stock,
+                            "stock_count": "unlimited" if ep_unlimited else (int(ep_stock) if isinstance(ep_stock, (int, float)) else "api_on_demand"),
                             "product_url": "https://larastock.store",
-                            "desc_ar": _clean_desc(ep.get("desc")),
-                            "desc_en": _clean_desc(ep.get("desc")),
+                            "desc_ar": _clean_desc(ep.get("desc_ar") or ep.get("desc")),
+                            "desc_en": _clean_desc(ep.get("desc_en") or ep.get("desc")),
                         }
                     )
+                    if len(items) >= 10:
+                        break
             return {"configured": True, "count": len(items), "products": items}
         except Exception as exc:
             return {"configured": True, "error": str(exc), "products": []}

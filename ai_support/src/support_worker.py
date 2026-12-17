@@ -53,6 +53,7 @@ class SupportWorker:
         self._pending_tasks: dict[int, asyncio.Task[None]] = {}
         self._pending_images: dict[int, tuple[str, str]] = {}
         self._human_cooldown_until: dict[int, float] = {}
+        self._ai_sending_chats: dict[int, int] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._running = False
         self._ai.set_telegram_search_callback(self.search_telegram_messages)
@@ -368,6 +369,14 @@ class SupportWorker:
         chat_id = event.chat_id
         if not isinstance(chat_id, int) or chat_id <= 0 or chat_id == self._self_id:
             return
+        msg_id = getattr(event.message, "id", None)
+        if self._ai_sending_chats.get(chat_id, 0) > 0:
+            self._storage.record_ai_sent_id(chat_id, msg_id)
+            return
+        if self._storage.is_ai_sent_id(chat_id, msg_id):
+            return
+
+        self._storage.record_human_sent_id(chat_id, msg_id)
         self._human_cooldown_until[chat_id] = asyncio.get_running_loop().time() + 180.0
         text = (event.message.message or "").strip()
         if event.message.document:
@@ -378,12 +387,23 @@ class SupportWorker:
         existing = self._pending_tasks.get(chat_id)
         if existing and not existing.done():
             existing.cancel()
-        self._storage.add_message(chat_id, "assistant", text, tg_msg_id=event.message.id)
-        if len(text) >= 12:
-            recent = self._storage.get_recent_messages(chat_id, 5)
-            last_user = next((m.content for m in reversed(recent) if m.role == "user"), "")
-            if last_user:
-                count = self._storage.record_learning_example(last_user, text)
+        self._storage.add_message(chat_id, "assistant", text, tg_msg_id=msg_id)
+        recent = self._storage.get_recent_messages(chat_id, 10)
+        last_user_idx = -1
+        for i in range(len(recent) - 1, -1, -1):
+            if recent[i].role == "user":
+                last_user_idx = i
+                break
+        if last_user_idx >= 0:
+            last_user = recent[last_user_idx].content
+            trailing_owner = [
+                m.content.strip()
+                for m in recent[last_user_idx + 1 :]
+                if m.role == "assistant" and m.content.strip()
+            ]
+            combined = " | ".join(trailing_owner) if trailing_owner else text
+            if len(combined) >= 8 and combined.lower() not in {"ok", "okay", "ty", "hi", "hello", "تمام"}:
+                count = self._storage.record_learning_example(last_user, combined)
                 if count > 0 and count % 3 == 0:
                     asyncio.create_task(self._refresh_learned_style_bg())
 
@@ -494,6 +514,8 @@ class SupportWorker:
                 m_ts = m_dt.isoformat() if m_dt else ""
                 m_role = "assistant" if m.out else "user"
                 self._storage.add_message(user_id, m_role, m_text, tg_msg_id=m.id, created_at=m_ts)
+                if m_role == "assistant" and self._storage.is_human_owner_msg(user_id, getattr(m, "id", None)):
+                    m_text = f"[رد المالك البشري — له الأولوية القصوى]: {m_text}"
                 live_msgs.append((m_role, m_text, m_ts))
         except Exception as exc:
             logger.warning("Live Telegram history fetch failed for %s: %s", user_id, exc)
@@ -569,10 +591,19 @@ class SupportWorker:
                     self._storage.get_support_session(),
                 ),
             )
-            sent = await self._client.send_message(user_id, safe_text)
-            self._storage.add_message(
-                user_id, "assistant", safe_text, tg_msg_id=sent.id
-            )
+            self._ai_sending_chats[user_id] = self._ai_sending_chats.get(user_id, 0) + 1
+            try:
+                sent = await self._client.send_message(user_id, safe_text)
+                self._storage.record_ai_sent_id(user_id, getattr(sent, "id", None))
+                self._storage.add_message(
+                    user_id, "assistant", safe_text, tg_msg_id=sent.id
+                )
+            finally:
+                rem = self._ai_sending_chats.get(user_id, 1) - 1
+                if rem <= 0:
+                    self._ai_sending_chats.pop(user_id, None)
+                else:
+                    self._ai_sending_chats[user_id] = rem
 
             if ai_reply.escalated:
                 updated = self._storage.get_customer(user_id) or customer

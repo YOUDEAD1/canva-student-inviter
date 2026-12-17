@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -92,9 +93,21 @@ class SupportStorage:
                                 str(m.get("created_at") or self._now_iso()),
                             ),
                         )
-            cfg = self._mongo_db["ai_support_config"].find_one({"_id": "main"}, {"learned_style": 1})
-            if cfg and cfg.get("learned_style") and not self.get_learned_style():
-                self.set_learned_style(str(cfg["learned_style"]))
+            cfg = self._mongo_db["ai_support_config"].find_one(
+                {"_id": "main"},
+                {"learned_style": 1, "learned_examples": 1, "ai_sent_msg_ids": 1, "human_sent_msg_ids": 1, "ai_tracked_min": 1},
+            )
+            if cfg:
+                if cfg.get("learned_style") and not self.get_learned_style():
+                    self.set_learned_style(str(cfg["learned_style"]))
+                for kv_key in ("ai_sent_msg_ids", "human_sent_msg_ids", "ai_tracked_min", "learned_examples"):
+                    val = cfg.get(kv_key)
+                    if val and not self._conn.execute("SELECT 1 FROM kv_store WHERE key = ?", (kv_key,)).fetchone():
+                        with self._conn:
+                            self._conn.execute(
+                                "INSERT OR IGNORE INTO kv_store (key, value) VALUES (?, ?)",
+                                (kv_key, json.dumps(val, ensure_ascii=False)),
+                            )
         except Exception:
             pass
 
@@ -225,7 +238,7 @@ class SupportStorage:
         """Store a recent (customer_msg, human_owner_reply) pair for continuous learning."""
         u = " ".join((user_msg or "").split())[:350]
         a = " ".join((admin_reply or "").split())[:500]
-        if not u or len(a) < 12:
+        if not u or len(a) < 8:
             return 0
         examples = self.get_learning_examples()
         if examples and examples[-1] == (u, a):
@@ -285,6 +298,83 @@ class SupportStorage:
         if not row:
             return True
         return row["value"] == "1"
+
+    def _get_kv_json(self, key: str, default: object) -> object:
+        row = self._conn.execute("SELECT value FROM kv_store WHERE key = ?", (key,)).fetchone()
+        if not row or not row["value"]:
+            return default
+        try:
+            return json.loads(row["value"])
+        except Exception:
+            return default
+
+    def _set_kv_json(self, key: str, data: object) -> None:
+        payload = json.dumps(data, ensure_ascii=False)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, payload),
+            )
+        if self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_support_config"].update_one(
+                    {"_id": "main"}, {"$set": {key: data}}, upsert=True
+                )
+            except Exception:
+                pass
+
+    def _append_tracked_msg_id(self, key: str, user_id: int, tg_msg_id: int, limit: int = 800) -> None:
+        if not tg_msg_id:
+            return
+        token = f"{int(user_id)}:{int(tg_msg_id)}"
+        raw = self._get_kv_json(key, [])
+        items: list[str] = [str(x) for x in raw] if isinstance(raw, list) else []
+        if token not in items:
+            items.append(token)
+            items = items[-limit:]
+            self._set_kv_json(key, items)
+
+    def record_ai_sent_id(self, user_id: int, tg_msg_id: Optional[int]) -> None:
+        if not tg_msg_id:
+            return
+        self._append_tracked_msg_id("ai_sent_msg_ids", user_id, tg_msg_id)
+        uid_key = str(int(user_id))
+        raw_min = self._get_kv_json("ai_tracked_min", {})
+        min_map: dict[str, int] = dict(raw_min) if isinstance(raw_min, dict) else {}
+        if uid_key not in min_map:
+            min_map[uid_key] = int(tg_msg_id)
+            self._set_kv_json("ai_tracked_min", min_map)
+
+    def record_human_sent_id(self, user_id: int, tg_msg_id: Optional[int]) -> None:
+        if not tg_msg_id:
+            return
+        self._append_tracked_msg_id("human_sent_msg_ids", user_id, tg_msg_id)
+
+    def is_ai_sent_id(self, user_id: int, tg_msg_id: Optional[int]) -> bool:
+        if not tg_msg_id:
+            return False
+        token = f"{int(user_id)}:{int(tg_msg_id)}"
+        raw = self._get_kv_json("ai_sent_msg_ids", [])
+        return isinstance(raw, list) and token in raw
+
+    def is_human_owner_msg(self, user_id: int, tg_msg_id: Optional[int]) -> bool:
+        if not tg_msg_id:
+            return False
+        token = f"{int(user_id)}:{int(tg_msg_id)}"
+        human_raw = self._get_kv_json("human_sent_msg_ids", [])
+        if isinstance(human_raw, list) and token in human_raw:
+            return True
+        if self.is_ai_sent_id(user_id, tg_msg_id):
+            return False
+        raw_min = self._get_kv_json("ai_tracked_min", {})
+        if isinstance(raw_min, dict):
+            min_id = raw_min.get(str(int(user_id)))
+            if min_id is not None and int(tg_msg_id) > int(min_id):
+                return True
+        return False
 
     def upsert_customer(self, user_id: int, username: str, full_name: str) -> CustomerState:
         now = self._now_iso()
