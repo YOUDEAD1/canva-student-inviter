@@ -221,6 +221,47 @@ class SupportStorage:
             except Exception:
                 pass
 
+    def record_learning_example(self, user_msg: str, admin_reply: str) -> int:
+        """Store a recent (customer_msg, human_owner_reply) pair for continuous learning."""
+        u = " ".join((user_msg or "").split())[:350]
+        a = " ".join((admin_reply or "").split())[:500]
+        if not u or len(a) < 12:
+            return 0
+        examples = self.get_learning_examples()
+        if examples and examples[-1] == (u, a):
+            return len(examples)
+        examples.append((u, a))
+        examples = examples[-25:]
+        payload = json.dumps(examples, ensure_ascii=False)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('learned_examples', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (payload,),
+            )
+        if self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_support_config"].update_one(
+                    {"_id": "main"}, {"$set": {"learned_examples": examples}}, upsert=True
+                )
+            except Exception:
+                pass
+        return len(examples)
+
+    def get_learning_examples(self) -> list[tuple[str, str]]:
+        row = self._conn.execute(
+            "SELECT value FROM kv_store WHERE key = 'learned_examples'"
+        ).fetchone()
+        if not row or not row["value"]:
+            return []
+        try:
+            raw = json.loads(row["value"])
+            return [(str(x[0]), str(x[1])) for x in raw if isinstance(x, (list, tuple)) and len(x) >= 2]
+        except Exception:
+            return []
+
     def get_learned_style(self) -> str:
         row = self._conn.execute(
             "SELECT value FROM kv_store WHERE key = 'learned_style'"

@@ -289,9 +289,9 @@ class SupportWorker:
                     if isinstance(raw_txt, (bytes, bytearray)):
                         decoded = bytes(raw_txt).decode("utf-8", errors="replace")
                         self._storage.index_supplier_file(
-                            chat_id=user_id,
-                            username=username,
-                            name=full_name,
+                            chat_id=chat_id,
+                            username="",
+                            name=str(chat_id),
                             file_name=fname or "supplier.txt",
                             content=decoded,
                             tg_msg_id=event.message.id,
@@ -305,6 +305,24 @@ class SupportWorker:
         if existing and not existing.done():
             existing.cancel()
         self._storage.add_message(chat_id, "assistant", text, tg_msg_id=event.message.id)
+        if len(text) >= 12:
+            recent = self._storage.get_recent_messages(chat_id, 5)
+            last_user = next((m.content for m in reversed(recent) if m.role == "user"), "")
+            if last_user:
+                count = self._storage.record_learning_example(last_user, text)
+                if count > 0 and count % 3 == 0:
+                    asyncio.create_task(self._refresh_learned_style_bg())
+
+    async def _refresh_learned_style_bg(self) -> None:
+        try:
+            examples = self._storage.get_learning_examples()
+            if not examples:
+                return
+            summary = await self._ai.summarize_support_style(examples[-15:])
+            if summary:
+                self._storage.set_learned_style(summary)
+        except Exception as exc:
+            logger.debug("Background style refresh skipped: %s", exc)
 
     async def _handle_incoming_message(self, event: events.NewMessage.Event) -> None:
         if not self._running or event.message is None:
@@ -343,9 +361,9 @@ class SupportWorker:
                     if isinstance(raw_txt, (bytes, bytearray)):
                         decoded = bytes(raw_txt).decode("utf-8", errors="replace")
                         self._storage.index_supplier_file(
-                            chat_id=user_id,
-                            username=username,
-                            name=full_name,
+                            chat_id=chat_id,
+                            username="",
+                            name=str(chat_id),
                             file_name=fname or "supplier.txt",
                             content=decoded,
                             tg_msg_id=event.message.id,
@@ -365,9 +383,9 @@ class SupportWorker:
                     if isinstance(raw_txt, (bytes, bytearray)):
                         decoded = bytes(raw_txt).decode("utf-8", errors="replace")
                         self._storage.index_supplier_file(
-                            chat_id=user_id,
-                            username=username,
-                            name=full_name,
+                            chat_id=chat_id,
+                            username="",
+                            name=str(chat_id),
                             file_name=fname or "supplier.txt",
                             content=decoded,
                             tg_msg_id=event.message.id,
