@@ -85,10 +85,13 @@ def process_one_job(
         "render" if job_cookies_json else ("local_file" if cookies_file_to_use else "chrome_profile"),
     )
 
+    cdp_url = os.getenv("CANVA_CDP_URL", "").strip() or None
+
     try:
         records = send_invites_via_chrome(
             emails,
             profile_dir=profile_dir,
+            cdp_url=cdp_url,
             cookies_file=cookies_file_to_use,
             cookies_json_text=job_cookies_json,
             headless=False,
