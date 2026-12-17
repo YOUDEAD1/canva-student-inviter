@@ -29,6 +29,8 @@ class OrderRecord:
     status: str
     delivered_email: str = ""
     delivered_credentials: str = ""
+    verified: bool = True
+    format_hint: str = ""
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,8 @@ class StoreLookupResult:
                     "status": o.status,
                     "delivered_email": o.delivered_email,
                     "delivered_credentials": o.delivered_credentials,
+                    "verified": o.verified,
+                    "format_hint": o.format_hint,
                 }
                 for o in self.orders
             ],
@@ -234,6 +238,7 @@ class StoreAdapter:
         query: str,
         complaint_time_iso: str = "",
         requesting_user_id: Optional[int] = None,
+        verification_email: str = "",
     ) -> StoreLookupResult:
         cleaned = query.strip()
         if not cleaned:
@@ -249,7 +254,11 @@ class StoreAdapter:
 
         if self._mode == "mongodb":
             return await asyncio.to_thread(
-                self._lookup_mongodb_sync, cleaned, complaint_time_iso, requesting_user_id
+                self._lookup_mongodb_sync,
+                cleaned,
+                complaint_time_iso,
+                requesting_user_id,
+                verification_email.strip(),
             )
 
         if self._mode == "http_api":
@@ -273,6 +282,8 @@ class StoreAdapter:
         complaint_dt: Optional[datetime],
         delivered_email: str = "",
         delivered_credentials: str = "",
+        verified: bool = True,
+        format_hint: str = "",
     ) -> OrderRecord:
         has_w, w_mins, w_details = parse_warranty_info(desc, product_name)
         expires_str = "غير محدد"
@@ -301,7 +312,25 @@ class StoreAdapter:
             status=status,
             delivered_email=delivered_email,
             delivered_credentials=delivered_credentials,
+            verified=verified,
+            format_hint=format_hint,
         )
+
+    @staticmethod
+    def _infer_format_hint(raw_delivery: Any) -> str:
+        first_line = next((ln.strip() for ln in str(raw_delivery or "").splitlines() if ln.strip()), "")
+        if not first_line:
+            return ""
+        if "|" in first_line:
+            parts = [p.strip() for p in first_line.split("|") if p.strip()]
+        else:
+            protected = first_line.replace("https://", "https_SLASH_").replace("http://", "http_SLASH_")
+            parts = [p.replace("https_SLASH_", "https://").replace("http_SLASH_", "http://").strip() for p in protected.split(":", 2) if p.strip()]
+        if len(parts) >= 3 and "@" in parts[0]:
+            return "3 أجزاء: الأول إيميل، الثاني باسورد، الثالث موقع/رابط الـ OTP"
+        if len(parts) == 2 and "@" in parts[0]:
+            return "جزءان: الأول إيميل، الثاني باسورد"
+        return ""
 
     @staticmethod
     def _extract_email_only(raw_delivery: Any) -> str:
@@ -314,6 +343,7 @@ class StoreAdapter:
         query: str,
         complaint_time_iso: str = "",
         requesting_user_id: Optional[int] = None,
+        verification_email: str = "",
     ) -> StoreLookupResult:
         try:
             db = self._get_mongo_db()
@@ -388,6 +418,7 @@ class StoreAdapter:
                         desc=desc,
                         status=str(doc.get("status") or doc.get("delivery_status") or "unknown"),
                         complaint_dt=complaint_dt,
+                        verified=is_owner,
                     )
                 )
 
@@ -402,23 +433,31 @@ class StoreAdapter:
                     )
                     desc = str(prod.get("desc_ar") or prod.get("desc_en") or "")
                     owner_uid = doc.get("user_id")
-                    is_owner = (
-                        requesting_user_id is not None
-                        and owner_uid is not None
-                        and int(owner_uid) == int(requesting_user_id)
+                    deliv_email = self._extract_email_only(doc.get("code_delivered"))
+                    email_ok = bool(
+                        verification_email
+                        and deliv_email
+                        and verification_email.lower() == deliv_email.lower()
                     )
-                    creds = str(doc.get("code_delivered") or "")[:300] if is_owner else ""
+                    is_owner = (
+                        requesting_user_id is None
+                        or (owner_uid is not None and int(owner_uid) == int(requesting_user_id))
+                    )
+                    is_verified = is_owner or email_ok
+                    creds = str(doc.get("code_delivered") or "")[:300] if is_verified else ""
                     records.append(
                         self._build_order_record(
                             order_id=str(doc.get("order_id") or doc.get("_id")),
-                            customer_id=str(owner_uid or "") if is_owner else "",
+                            customer_id=str(owner_uid or "") if is_verified else "",
                             product_name=pname,
                             purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
                             desc=desc,
                             status="delivered" if doc.get("code_delivered") else "recorded",
                             complaint_dt=complaint_dt,
-                            delivered_email=self._extract_email_only(doc.get("code_delivered")) if is_owner else "",
+                            delivered_email=deliv_email if is_verified else "",
                             delivered_credentials=creds,
+                            verified=is_verified,
+                            format_hint=self._infer_format_hint(creds) if is_verified else "",
                         )
                     )
 
@@ -444,24 +483,32 @@ class StoreAdapter:
                     )
                     desc = str(prod.get("desc_ar") or prod.get("desc_en") or "")
                     owner_uid = doc.get("api_user_id")
-                    is_owner = (
-                        requesting_user_id is not None
-                        and owner_uid is not None
-                        and int(owner_uid) == int(requesting_user_id)
-                    )
                     codes_str = _join_codes(doc.get("codes"))
-                    creds = codes_str[:300] if is_owner else ""
+                    deliv_email = self._extract_email_only(codes_str)
+                    email_ok = bool(
+                        verification_email
+                        and deliv_email
+                        and verification_email.lower() == deliv_email.lower()
+                    )
+                    is_owner = (
+                        requesting_user_id is None
+                        or (owner_uid is not None and int(owner_uid) == int(requesting_user_id))
+                    )
+                    is_verified = is_owner or email_ok
+                    creds = codes_str[:300] if is_verified else ""
                     records.append(
                         self._build_order_record(
                             order_id=str(doc.get("order_id") or doc.get("_id")),
-                            customer_id=str(owner_uid or "") if is_owner else "",
+                            customer_id=str(owner_uid or "") if is_verified else "",
                             product_name=pname,
                             purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
                             desc=desc,
                             status=str(doc.get("status") or ("delivered" if codes_str else "unknown")),
                             complaint_dt=complaint_dt,
-                            delivered_email=self._extract_email_only(codes_str) if is_owner else "",
+                            delivered_email=deliv_email if is_verified else "",
                             delivered_credentials=creds,
+                            verified=is_verified,
+                            format_hint=self._infer_format_hint(creds) if is_verified else "",
                         )
                     )
 
@@ -473,13 +520,19 @@ class StoreAdapter:
                     ext_filters.append({"user_id": user_id})
                 for doc in db["ext_orders"].find({"$or": ext_filters}).sort("_id", -1).limit(5 - len(records)):
                     owner_uid = doc.get("user_id")
-                    is_owner = (
-                        requesting_user_id is not None
-                        and owner_uid is not None
-                        and int(owner_uid) == int(requesting_user_id)
-                    )
                     codes_str = _join_codes(doc.get("codes"))
-                    creds = codes_str[:300] if is_owner else ""
+                    deliv_email = self._extract_email_only(codes_str)
+                    email_ok = bool(
+                        verification_email
+                        and deliv_email
+                        and verification_email.lower() == deliv_email.lower()
+                    )
+                    is_owner = (
+                        requesting_user_id is None
+                        or (owner_uid is not None and int(owner_uid) == int(requesting_user_id))
+                    )
+                    is_verified = is_owner or email_ok
+                    creds = codes_str[:300] if is_verified else ""
                     pname = str(doc.get("product_name") or doc.get("ext_product_id") or "")
                     ext_desc = ""
                     ext_pid = str(doc.get("ext_product_id") or "").strip()
@@ -493,14 +546,16 @@ class StoreAdapter:
                     records.append(
                         self._build_order_record(
                             order_id=str(doc.get("order_id") or doc.get("ext_order_id") or doc.get("_id")),
-                            customer_id=str(owner_uid or "") if is_owner else "",
+                            customer_id=str(owner_uid or "") if is_verified else "",
                             product_name=pname,
                             purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
                             desc=ext_desc,
                             status=str(doc.get("status") or "unknown"),
                             complaint_dt=complaint_dt,
-                            delivered_email=self._extract_email_only(codes_str) if is_owner else "",
+                            delivered_email=deliv_email if is_verified else "",
                             delivered_credentials=creds,
+                            verified=is_verified,
+                            format_hint=self._infer_format_hint(creds) if is_verified else "",
                         )
                     )
 
