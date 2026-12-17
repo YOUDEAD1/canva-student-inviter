@@ -331,6 +331,18 @@ class StoreAdapter:
                 if user_doc and user_doc.get("user_id") is not None:
                     user_id = int(user_doc["user_id"])
 
+            if (
+                requesting_user_id is not None
+                and user_id is not None
+                and int(user_id) != int(requesting_user_id)
+            ):
+                return StoreLookupResult(
+                    configured=True,
+                    found=False,
+                    orders=[],
+                    error="لأسباب أمنية، ممنوع عرض طلبات أو معلومات حساب شخص آخر عبر اليوزر أو الـ ID. اطلب رقم الطلب (Order ID).",
+                )
+
             or_filters: list[dict[str, Any]] = [{"order_id": query}]
             if ObjectId.is_valid(query):
                 or_filters.append({"_id": ObjectId(query)})
@@ -362,10 +374,15 @@ class StoreAdapter:
                     or ""
                 )
                 desc = str(prod.get("desc_ar") or prod.get("desc_en") or "")
+                owner_uid = doc.get("user_id")
+                is_owner = (
+                    requesting_user_id is None
+                    or (owner_uid is not None and int(owner_uid) == int(requesting_user_id))
+                )
                 records.append(
                     self._build_order_record(
                         order_id=str(doc.get("order_id") or doc.get("_id")),
-                        customer_id=str(doc.get("user_id") or ""),
+                        customer_id=str(owner_uid or "") if is_owner else "",
                         product_name=pname,
                         purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
                         desc=desc,
@@ -394,13 +411,13 @@ class StoreAdapter:
                     records.append(
                         self._build_order_record(
                             order_id=str(doc.get("order_id") or doc.get("_id")),
-                            customer_id=str(owner_uid or ""),
+                            customer_id=str(owner_uid or "") if is_owner else "",
                             product_name=pname,
                             purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
                             desc=desc,
                             status="delivered" if doc.get("code_delivered") else "recorded",
                             complaint_dt=complaint_dt,
-                            delivered_email=self._extract_email_only(doc.get("code_delivered")),
+                            delivered_email=self._extract_email_only(doc.get("code_delivered")) if is_owner else "",
                             delivered_credentials=creds,
                         )
                     )
@@ -437,13 +454,13 @@ class StoreAdapter:
                     records.append(
                         self._build_order_record(
                             order_id=str(doc.get("order_id") or doc.get("_id")),
-                            customer_id=str(owner_uid or ""),
+                            customer_id=str(owner_uid or "") if is_owner else "",
                             product_name=pname,
                             purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
                             desc=desc,
                             status=str(doc.get("status") or ("delivered" if codes_str else "unknown")),
                             complaint_dt=complaint_dt,
-                            delivered_email=self._extract_email_only(codes_str),
+                            delivered_email=self._extract_email_only(codes_str) if is_owner else "",
                             delivered_credentials=creds,
                         )
                     )
@@ -476,13 +493,13 @@ class StoreAdapter:
                     records.append(
                         self._build_order_record(
                             order_id=str(doc.get("order_id") or doc.get("ext_order_id") or doc.get("_id")),
-                            customer_id=str(owner_uid or ""),
+                            customer_id=str(owner_uid or "") if is_owner else "",
                             product_name=pname,
                             purchased_at=_format_ts(doc.get("created_at"), doc.get("_id")),
                             desc=ext_desc,
                             status=str(doc.get("status") or "unknown"),
                             complaint_dt=complaint_dt,
-                            delivered_email=self._extract_email_only(codes_str),
+                            delivered_email=self._extract_email_only(codes_str) if is_owner else "",
                             delivered_credentials=creds,
                         )
                     )
@@ -592,13 +609,19 @@ class StoreAdapter:
         except Exception as exc:
             return {"configured": True, "error": str(exc), "products": []}
 
-    async def get_store_info(self, user_query: str = "") -> dict[str, Any]:
+    async def get_store_info(
+        self, user_query: str = "", requesting_user_id: Optional[int] = None
+    ) -> dict[str, Any]:
         """Read non-secret live store settings, announcements, and optional customer profile from MongoDB."""
         if self._mode != "mongodb":
             return {"configured": False}
-        return await asyncio.to_thread(self._get_store_info_sync, user_query.strip())
+        return await asyncio.to_thread(
+            self._get_store_info_sync, user_query.strip(), requesting_user_id
+        )
 
-    def _get_store_info_sync(self, user_query: str = "") -> dict[str, Any]:
+    def _get_store_info_sync(
+        self, user_query: str = "", requesting_user_id: Optional[int] = None
+    ) -> dict[str, Any]:
         try:
             db = self._get_mongo_db()
             secret_words = ("key", "secret", "token", "pass", "session", "priv")
@@ -627,38 +650,48 @@ class StoreAdapter:
                 )
                 if u:
                     uid = u.get("user_id")
-                    recent_deps = [
-                        {
-                            "pending_id": str(d.get("pending_id") or ""),
-                            "coin": str(d.get("coin") or ""),
-                            "amount_usd": d.get("unique_amount_usd") or d.get("base_amount_usd"),
-                            "status": str(d.get("status") or ""),
-                            "created_at": _format_ts(d.get("created_at"), d.get("_id")),
+                    if (
+                        requesting_user_id is not None
+                        and uid is not None
+                        and int(uid) != int(requesting_user_id)
+                    ):
+                        customer_info = {
+                            "privacy_blocked": True,
+                            "message": "ممنوع عرض بيانات أو رصيد حساب شخص آخر عبر اليوزر أو الـ ID. اطلب رقم الطلب (Order ID) فقط.",
                         }
-                        for d in db["pending_deposits"].find({"user_id": uid}).sort("_id", -1).limit(3)
-                    ]
-                    recent_canva_jobs = [
-                        {
-                            "order_id": str(j.get("order_id") or ""),
-                            "product_name": str(j.get("product_name") or ""),
-                            "email": str(j.get("email") or ""),
-                            "status": str(j.get("status") or ""),
-                            "error": str(j.get("error") or ""),
-                            "created_at": _format_ts(j.get("created_at"), j.get("_id")),
+                    else:
+                        recent_deps = [
+                            {
+                                "pending_id": str(d.get("pending_id") or ""),
+                                "coin": str(d.get("coin") or ""),
+                                "amount_usd": d.get("unique_amount_usd") or d.get("base_amount_usd"),
+                                "status": str(d.get("status") or ""),
+                                "created_at": _format_ts(d.get("created_at"), d.get("_id")),
+                            }
+                            for d in db["pending_deposits"].find({"user_id": uid}).sort("_id", -1).limit(3)
+                        ]
+                        recent_canva_jobs = [
+                            {
+                                "order_id": str(j.get("order_id") or ""),
+                                "product_name": str(j.get("product_name") or ""),
+                                "email": str(j.get("email") or ""),
+                                "status": str(j.get("status") or ""),
+                                "error": str(j.get("error") or ""),
+                                "created_at": _format_ts(j.get("created_at"), j.get("_id")),
+                            }
+                            for j in db["canva_invite_jobs"].find({"user_id": uid}).sort("_id", -1).limit(3)
+                        ]
+                        customer_info = {
+                            "user_id": uid,
+                            "username": u.get("username"),
+                            "name": u.get("name"),
+                            "balance_usd": u.get("balance"),
+                            "lang": u.get("lang"),
+                            "joined_at": _format_ts(u.get("created_at"), u.get("_id")),
+                            "referral_earned_usd": u.get("ref_v2_earned"),
+                            "recent_pending_deposits": recent_deps,
+                            "recent_canva_invite_jobs": recent_canva_jobs,
                         }
-                        for j in db["canva_invite_jobs"].find({"user_id": uid}).sort("_id", -1).limit(3)
-                    ]
-                    customer_info = {
-                        "user_id": uid,
-                        "username": u.get("username"),
-                        "name": u.get("name"),
-                        "balance_usd": u.get("balance"),
-                        "lang": u.get("lang"),
-                        "joined_at": _format_ts(u.get("created_at"), u.get("_id")),
-                        "referral_earned_usd": u.get("ref_v2_earned"),
-                        "recent_pending_deposits": recent_deps,
-                        "recent_canva_invite_jobs": recent_canva_jobs,
-                    }
 
             return {
                 "configured": True,
