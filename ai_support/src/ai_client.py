@@ -400,6 +400,8 @@ class AIClient:
         self._http = httpx.AsyncClient(timeout=timeout_seconds)
         self._tg_search_cb = None
         self._learn_kb_cb = None
+        self._send_peer_cb = None
+        self._bot_notify_cb = None
         self._force_escalate = False
 
     def set_telegram_search_callback(self, cb) -> None:
@@ -407,6 +409,12 @@ class AIClient:
 
     def set_learn_knowledge_callback(self, cb) -> None:
         self._learn_kb_cb = cb
+
+    def set_send_peer_callback(self, cb) -> None:
+        self._send_peer_cb = cb
+
+    def set_bot_notify_callback(self, cb) -> None:
+        self._bot_notify_cb = cb
 
     def reload_knowledge(self) -> int:
         self._knowledge_cache = load_knowledge_base(self._knowledge_file, self._store_docs_dir)
@@ -516,8 +524,16 @@ class AIClient:
             "1.6 **سرية الموردين والمتاجر المزوّدة المطلقة**: يُمنع منعاً باتاً ذكر أي اسم أو `@username` أو رابط أو معرف لأي مورد أو شريك أو متجر API خارجي للعملاء — لا تصريحاً ولا كمثال ولا حتى عند الرفض! إذا طلب أي عميل يوزر مورد أو مصدر الحسابات، اكتفي بالقول بلطف إن بيانات الموردين سرية خاصة بإدارة LARA STOCK ويمكنه الطلب مباشرة من موقعنا `https://larastock.store` أو البوت.\n"
             f"1.7 **الوعي الزمني الحي ({cur_year}/{next_year}) + البحث المباشر والتطور الذاتي**: يُمنع منعاً باتاً الجمود في سنة تدريب قديمة أو الادعاء أن أحدث موديلات الذكاء الاصطناعي هي GPT-4o أو Claude 3.5 أو Gemini 1.5! عندما يذكر العميل موديلات أو تحديثات جديدة لعام {cur_year}/{next_year} (مثل GPT-5.x أو Codex أو Claude 4.x / Opus / Sonnet أو Gemini 3.8 / Gemini 4 أو Grok أو Manus أو تغييرات المنصات/العملات)، أو عند الشك في أي معلومة حديثة، **استخدمي أداة `search_web` فوراً** للتحقق من أحدث أخبار ومعلومات الويب اليوم ({today_str}) ثم أجيبي بحداثة وذكاء. وإذا تحققتِ من معلومة تقنية أو تحديث مهم عبر `search_web`، يمكنك حفظها بأداة `learn_verified_update` لتطوري معرفتك للمحادثات القادمة.\n"
             "2. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو طلب تعويضاً أو شرحاً لطريقة الدخول، استخدم `lookup_order`: **إذا ظهر `verified: false` (أي أن الطلب مسجل بحساب تليجرام آخر)، اطلب من العميل إرسال الإيميل الخاص بالطلب للتحقق أولاً ثم مرّره في `lookup_order(query=..., verification_email=...)` ولا تكشف أي بيانات قبل التحقق.** وعند التحقق (`verified: true`): قارن وقت أول رسالة شكوى (`complaint_time_iso`) مع وقت انتهاء الضمان (`warranty_expires_at` / `warranty_expired_at_complaint`). **إذا طلب العميل شرحاً لصيغة الحساب المُسلّم (أو كان من 3 أجزاء مفصولة بـ `:` أو `|` كما في `format_hint`)، اشرح له بوضوح أن الجزء الأول هو الإيميل، والجزء الثاني هو الباسورد، والجزء الثالث هو موقع/رابط استخراج كود الـ OTP.** وإذا أرسل العميل صورة فيها خطأ من طرفه (مثل كتابة إيميل خاطئ مثل `@yahoo.com` بدلاً من `delivered_email`)، نبّهه فوراً وأرسل له الإيميل الصحيح وكلمة السر من `delivered_credentials` ليعدّله ويجرّب مرة أخرى.\n"
-            "3. إذا أرسل العميل TXID / هاش معاملة (أو صورة إيصال فيها `Txid` / `Order ID`)، **استخدم `lookup_transaction` فوراً** لفحصه في قاعدة البيانات وعلى البلوكشين وحجزه في `ai_tx_claims` لمنع تكرار استخدامه. **لا تضف أي رصيد أبداً بنفسك**؛ إذا ظهر `invalid_or_not_found_txid: true` أخبر العميل أن الـ TXID غير صحيح أو غير موجود واطلب منه إرسال الـ TXID الصحيح كاملاً. إذا ظهر `impersonation_alert: true` ارفضه وحوّله للأدمن `[ESCALATE]`. وإذا كان الـ TXID صحيحاً ومؤكداً، انظر إلى `actual_recipient_wallet` (وليس `token_contract` أبداً)، واطلب من العميل **ID حسابه في الموقع (Website ID)** وحوّل الطلب للأدمن `[ESCALATE]`.\n"
-            "4. إذا كانت مشكلة العميل في تحويل **Binance ID / Binance Pay** أو أرسل رقماً طويلاً (15–22 رقماً مثل `471599864572403712`)، أخبريه أن يضع الـ **Order ID** في عملية الدفع، وإذا انتهت مهلة عملية الدفع يعيد إنشاء عملية دفع جديدة ويضع فيها الـ **Order ID** ليتم شحن رصيده.\n"
+            "2.1 **التعويض التلقائي المتكامل عبر المورّد (`request_supplier_replacement` / `complete_supplier_replacement`)**:\n"
+            "   - **عند العميل**: إذا كان الطلب موثّقاً (`verified: true`) والضمان لا يزال سارياً (أو استلم كمية/فئة أقل مثل 100$ بدل 500$) وطلب العميل تعويضاً/استبدالاً، استدعِ `request_supplier_replacement(order_id, issue_summary)` فوراً! تأخذ الأداة تفاصيل الطلب وتراسل المورّد تلقائياً وتفتح تذكرة متابعة دون إزعاج العميل بانتظار يدوي — وأخبري العميل بلطف أن طلبه قيد الاستبدال وسيصله البديل هنا فور وصوله.\n"
+            "   - **عند المورّد (`[تذاكر التعويض المنتظِرة رد هذا المزوّد الآن]`)**: إذا راسلك المورّد نفسه بكود/حساب بديل أو حل لإحدى التذاكر المفتوحة، استدعِ فوراً `complete_supplier_replacement(ticket_id, replacement_payload, customer_message)` لتسليم البديل تلقائياً للعميل بلغته (وبدون أي ذكر لاسم المورّد أو المتجر الخارجي) وإشعار الأدمن! وإذا رفض المورّد التعويض فاستدعِ `escalate_supplier_ticket`.\n"
+            "3. **مشاكل الدفع والإيداع بالخطوات الكاملة + منع التكرار والنسيان**:\n"
+            "   - أولاً راجعي `[سجل العميل المالي الدائم في البوت]`؛ إذا كان للعميل TXID مُضاف مسبقاً أو إضافة رصيد من الأدمن تطابق شكواه، أخبريه فوراً بالتفاصيل الكاملة (المبلغ المضاف + التاريخ + أنه وصل عبر الأدمن/البوت + رصيده الحالي) **ولا تضيفي مرة ثانية!**\n"
+            "   - إذا قال العميل إنه حوّل ولم يُقبل الدفع ولم يرسل إثباتاته بعد، اتبعي هذه الخطوات بالترتيب:\n"
+            "     (أ) **صورة المحفظة/التحويل**: اطلبي منه إرسال صورة من المحفظة/عملية التحويل (ما لم يكن قد أرسلها الآن أو سابقاً في سجله)، واقرئي منها المحفظة والشبكة والمبلغ والـ TXID بالرؤية البصرية.\n"
+            "     (ب) **رقم المعاملة (`TXID / Hash / Order ID`)**: اطلبيه منه ثم افحصيه فوراً بأداة `lookup_transaction`. إذا ظهر `already_credited: true` أخبريه فوراً بالبيانات الكاملة (من الأدمن/البوت ولأي ID أُضيف ومتى). إذا ظهر `invalid_or_not_found_txid: true` أخبريه أن يرسل الـ TXID الصحيح.\n"
+            "     (ج) **ID حساب البوت (`target_bot_user_id`) + إضافة الرصيد من البوت**: بعد وجود صورة المحفظة والـ TXID غير المستخدم، اطلبي من العميل **ID حسابه في البوت** ثم استدعي فوراً `verify_and_credit_deposit(tx_id, target_bot_user_id)`! تتحقق الأداة من البلوكشين/البوت وتضيف الرصيد الفعلي وترسل إشعاراً من البوت للعميل والأدمن معاً. **ممنوع ادعاء إضافة الرصيد إذا لم تُرجع الأداة `ok: true`!**\n"
+            "4. إذا كانت مشكلة العميل في تحويل **Binance ID / Binance Pay** فقط أو أرسل رقماً طويلاً (15–22 رقماً مثل `471599864572403712`) ولم يكن طلب إيداع مكتمل، يمكنكِ أيضاً شرح وضع الـ **Order ID** في خانة الدفع أو فحصه عبر `lookup_transaction` و`verify_and_credit_deposit` إذا قدّم صورة المحفظة وID البوت.\n"
             "5. إذا سأل العميل عن المنتجات المتوفرة أو عن منتج معين، استخدمي `search_products`: اعرضي فقط المنتجات الظاهرة والمتوفرة (`in_stock: true`) وأرسلي له **رابط المنتج في الموقع (`product_url`)** مع شرح كامل التفاصيل (السعر، المدة، طريقة التشغيل، المشاكل أو القيود المحتملة، وشروط الضمان). **ممنوع إرسال أي منتج مخفي** (المنتجات المخفية لا تظهر في البحث فإذا سأل عنها قولي له إنه غير متوفر حالياً). وإذا كان المنتج منتهي الـ stock (`in_stock: false` أو `stock_count == 0`)، أخبريه بوضوح أن الـ stock منتهي / غير متوفر حالياً واقترحي بديلاً متوفراً.\n"
             "6. إذا جاء شخص يعرض **بيع منتج أو حسابات للمتجر (مورّد/بائع)**: استخدم `search_products` لمعرفة سعر البيع (`price_usd`) والتكلفة الداخلية (`internal_cost_usd`) — **ولا تكشف التكلفة الداخلية أبداً** — ثم تفاوض معه بذكاء للحصول على **أقل سعر ممكن** أقل من تكلفتنا، واسأله عن الكمية والضمان والصيغة، وعند الوصول لعرض نهائي أضف `[ESCALATE]` ليوافق المالك.\n"
             "7. إذا أرسل العميل أي رابط، استخدم `inspect_url` لفحصه: حذّره فوراً إذا كان مزيفاً (`possible_fake_store_link: true`)، أو اقرأ محتواه واشرحه له بالتفصيل.\n"
@@ -743,12 +759,38 @@ class AIClient:
                     )
             except Exception:
                 pass
+        if customer_user_id is not None and not is_supplier:
+            try:
+                fin_fn = getattr(self._store_adapter, "get_customer_financial_and_ticket_context", None)
+                if callable(fin_fn):
+                    fin_ctx = await asyncio.wait_for(fin_fn(customer_user_id), timeout=3.5)
+                    if isinstance(fin_ctx, dict) and fin_ctx:
+                        system_prompt += (
+                            "\n\n[سجل العميل المالي الدائم في البوت وإثباتاته وتذاكر التعويض — لا تنسه أبداً]:\n"
+                            + json.dumps(fin_ctx, ensure_ascii=False)
+                        )
+            except Exception:
+                pass
+        if is_supplier and customer_user_id is not None:
+            try:
+                sup_t_fn = getattr(self._store_adapter, "get_open_replacement_tickets_for_supplier", None)
+                if callable(sup_t_fn):
+                    open_t = await asyncio.wait_for(sup_t_fn(customer_user_id, customer_username), timeout=3.5)
+                    if open_t:
+                        system_prompt += (
+                            "\n\n[تذاكر التعويض المنتظِرة رد هذا المزوّد الآن — ai_replacement_tickets]:\n"
+                            + json.dumps(open_t, ensure_ascii=False)
+                            + "\nعندما يرسل هذا المزوّد كود/حساب التعويض، استدعِ فوراً `complete_supplier_replacement`!"
+                        )
+            except Exception:
+                pass
         system_prompt += (
             f"\n\n[MANDATORY LANGUAGE RULE: Reply ONLY in {target_lang}. "
             "Match the customer's exact language and dialect/script. Never reply in Arabic just because store docs/prompts are in Arabic, "
             "and never reply in English if the customer wrote in another language.]"
         )
         self._force_escalate = False
+        wallet_proof_seen_turn = bool(image_b64)
         if self._provider == "openai_compatible":
             raw = await self._run_openai_with_tools(
                 system_prompt,
@@ -758,6 +800,9 @@ class AIClient:
                 image_b64=image_b64,
                 image_mime=image_mime,
                 is_supplier=is_supplier,
+                target_lang=target_lang,
+                wallet_proof_seen=wallet_proof_seen_turn,
+                confidential_terms=merged_terms,
             )
         elif self._provider == "gemini":
             raw = await self._run_gemini_with_tools(
@@ -769,6 +814,9 @@ class AIClient:
                 image_mime=image_mime,
                 is_supplier=is_supplier,
                 model_override=preferred_model,
+                target_lang=target_lang,
+                wallet_proof_seen=wallet_proof_seen_turn,
+                confidential_terms=merged_terms,
             )
         else:
             raise AIClientError(f"Unsupported AI provider: {self._provider}")
@@ -798,6 +846,9 @@ class AIClient:
         customer_user_id: int | None = None,
         complaint_time_iso: str = "",
         is_supplier: bool = False,
+        target_lang: str = "Arabic",
+        wallet_proof_seen: bool = False,
+        confidential_terms: Sequence[str] = (),
     ) -> str:
         if name == "lookup_order":
             query = str(args.get("query", "")).strip()
@@ -880,6 +931,119 @@ class AIClient:
                 except Exception as exc:
                     return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
             return json.dumps({"ok": False, "error": "ذاكرة التطور غير متصلة حالياً."}, ensure_ascii=False)
+        if name == "verify_and_credit_deposit":
+            tx_id = str(args.get("tx_id") or "").strip()
+            raw_uid = str(args.get("target_bot_user_id") or customer_user_id or "").strip()
+            target_uid = int(raw_uid) if raw_uid.lstrip("-").isdigit() else 0
+            notes = str(args.get("notes") or "").strip()
+            chat_uid = int(customer_user_id or target_uid or 0)
+            res = await self._store_adapter.verify_and_credit_deposit(
+                tx_id=tx_id,
+                target_bot_user_id=target_uid,
+                claiming_chat_id=chat_uid,
+                wallet_proof_seen=wallet_proof_seen,
+                notes=notes,
+            )
+            if res.get("needs_escalate"):
+                self._force_escalate = True
+            if res.get("ok") and res.get("needs_bot_notify") and self._bot_notify_cb is not None:
+                try:
+                    await self._bot_notify_cb(
+                        target_uid=target_uid,
+                        amount_usd=float(res.get("amount_usd") or 0),
+                        tx_id=tx_id,
+                        method_label=str(res.get("method_label") or "On-chain"),
+                        new_balance=float(res.get("new_balance") or 0),
+                    )
+                except Exception:
+                    pass
+            return json.dumps(res, ensure_ascii=False)
+        if name == "request_supplier_replacement":
+            if customer_user_id is None:
+                return json.dumps({"ok": False, "error": "معرّف العميل غير متاح."}, ensure_ascii=False)
+            order_id = str(args.get("order_id") or "").strip()
+            issue = str(args.get("issue_summary") or "Account/key issue within warranty").strip()
+            res = await self._store_adapter.request_supplier_replacement(
+                order_id=order_id,
+                customer_user_id=customer_user_id,
+                issue_summary=issue,
+                customer_lang=target_lang,
+            )
+            if res.get("needs_escalate"):
+                self._force_escalate = True
+            if res.get("ok") and not res.get("already_exists") and res.get("supplier_message"):
+                sent_ok = False
+                if self._send_peer_cb is not None:
+                    try:
+                        sent_ok = await self._send_peer_cb(
+                            target_uid=int(res.get("supplier_user_id") or 0),
+                            username=str(res.get("supplier_username") or ""),
+                            text=str(res["supplier_message"]),
+                            record_as_ai=True,
+                            admin_notice=(
+                                f"📨 <b>طلب تعويض تلقائي مُرسل للمزود</b>\n"
+                                f"🎫 التذكرة: <code>{res.get('ticket_id')}</code>\n"
+                                f"🧾 الطلب: <code>{res.get('order_id')}</code>\n"
+                                f"📦 المنتج: {res.get('product_name')}\n"
+                                f"👤 العميل: <code>{customer_user_id}</code>\n"
+                                f"🔗 المزوّد: @{res.get('supplier_username') or res.get('supplier_user_id')}"
+                            ),
+                        )
+                    except Exception:
+                        sent_ok = False
+                res["dispatched_to_supplier"] = sent_ok
+            return json.dumps(res, ensure_ascii=False)
+        if name == "complete_supplier_replacement":
+            if not is_supplier:
+                return json.dumps({"ok": False, "error": "هذه الأداة مخصصة فقط لمحادثات الموردين."}, ensure_ascii=False)
+            ticket_id = str(args.get("ticket_id") or "").strip()
+            payload_txt = str(args.get("replacement_payload") or "").strip()
+            cust_msg = str(args.get("customer_message") or "").strip()
+            res = await self._store_adapter.complete_supplier_replacement(
+                ticket_id=ticket_id,
+                supplier_user_id=int(customer_user_id or 0),
+                replacement_payload=payload_txt,
+                customer_message=cust_msg,
+            )
+            if res.get("ok") and self._send_peer_cb is not None:
+                c_uid = int(res["customer_user_id"])
+                c_uname = str(res.get("customer_username") or "")
+                raw_msg = cust_msg or (
+                    f"✅ تم استبدال وتجهيز طلبك ({res.get('order_id')} - {res.get('product_name')}):\n\n"
+                    f"{payload_txt}\n\n"
+                    "نتمنى لك تجربة موفقة!"
+                )
+                if payload_txt not in raw_msg:
+                    raw_msg = f"{raw_msg}\n\n{payload_txt}"
+                safe_cust_msg = redact_customer_reply(
+                    raw_msg,
+                    extra_secrets=self._api_keys,
+                    confidential_terms=confidential_terms,
+                    is_supplier=False,
+                    allowed_username=c_uname,
+                )
+                delivered = await self._send_peer_cb(
+                    target_uid=c_uid,
+                    username=c_uname,
+                    text=safe_cust_msg,
+                    record_as_ai=True,
+                    admin_notice=(
+                        f"✅ <b>تم استلام التعويض من المزود وإرساله للعميل تلقائياً</b>\n"
+                        f"🎫 التذكرة: <code>{ticket_id}</code>\n"
+                        f"🧾 الطلب: <code>{res.get('order_id')}</code>\n"
+                        f"👤 العميل: <code>{c_uid}</code>"
+                    ),
+                )
+                res["delivered_to_customer_now"] = delivered
+            return json.dumps(res, ensure_ascii=False)
+        if name == "escalate_supplier_ticket":
+            if not is_supplier:
+                return json.dumps({"ok": False, "error": "مخصصة للموردين فقط."}, ensure_ascii=False)
+            ticket_id = str(args.get("ticket_id") or "").strip()
+            reason = str(args.get("reason") or "Supplier escalated").strip()
+            res = await self._store_adapter.escalate_supplier_ticket(ticket_id, reason)
+            self._force_escalate = True
+            return json.dumps(res, ensure_ascii=False)
         return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False)
 
     @staticmethod
@@ -938,6 +1102,9 @@ class AIClient:
         image_b64: str = "",
         image_mime: str = "image/jpeg",
         is_supplier: bool = False,
+        target_lang: str = "Arabic",
+        wallet_proof_seen: bool = False,
+        confidential_terms: Sequence[str] = (),
     ) -> str:
         tools = [
             {
@@ -1113,7 +1280,74 @@ class AIClient:
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "verify_and_credit_deposit",
+                    "description": "التحقق النهائي وإضافة رصيد الإيداع المؤكد لحساب العميل في البوت (يتطلب صورة المحفظة + TXID + target_bot_user_id، ويرسل إشعاراً من البوت للأدمن والعميل).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "tx_id": {"type": "string", "description": "الهاش أو Order ID من المحفظة"},
+                            "target_bot_user_id": {"type": "integer", "description": "رقم ID حساب العميل في البوت"},
+                            "notes": {"type": "string", "description": "الشبكة/الملاحظة المستخرجة من صورة المحفظة"},
+                        },
+                        "required": ["tx_id", "target_bot_user_id"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "request_supplier_replacement",
+                    "description": "رفع تذكرة تعويض/استبدال تلقائية لطلب موثق ذو ضمان سارٍ وإرسال رسالة مباشرة للمزوّد على تليجرام ثم متابعة الرد للعميل.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "order_id": {"type": "string"},
+                            "issue_summary": {"type": "string"},
+                        },
+                        "required": ["order_id", "issue_summary"],
+                    },
+                },
+            },
         ]
+        if is_supplier:
+            tools.extend(
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "complete_supplier_replacement",
+                            "description": "إغلاق تذكرة تعويض مفتوحة وتسليم الكود/الحساب البديل للعميل المنتظر تلقائياً بلغته.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "ticket_id": {"type": "string"},
+                                    "replacement_payload": {"type": "string"},
+                                    "customer_message": {"type": "string"},
+                                },
+                                "required": ["ticket_id", "replacement_payload"],
+                            },
+                        },
+                    },
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "escalate_supplier_ticket",
+                            "description": "تحويل تذكرة التعويض للأدمن البشري إذا رفض المزوّد أو تعذر الحل.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "ticket_id": {"type": "string"},
+                                    "reason": {"type": "string"},
+                                },
+                                "required": ["ticket_id", "reason"],
+                            },
+                        },
+                    },
+                ]
+            )
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for idx, item in enumerate(history):
             role = "assistant" if item.role == "assistant" else "user"
@@ -1155,6 +1389,9 @@ class AIClient:
                     customer_user_id=customer_user_id,
                     complaint_time_iso=complaint_time_iso,
                     is_supplier=is_supplier,
+                    target_lang=target_lang,
+                    wallet_proof_seen=wallet_proof_seen,
+                    confidential_terms=confidential_terms,
                 )
                 messages.append(
                     {
@@ -1261,6 +1498,9 @@ class AIClient:
         image_mime: str = "image/jpeg",
         is_supplier: bool = False,
         model_override: str = "",
+        target_lang: str = "Arabic",
+        wallet_proof_seen: bool = False,
+        confidential_terms: Sequence[str] = (),
     ) -> str:
         tools = [
             {
@@ -1408,6 +1648,62 @@ class AIClient:
                             "required": ["topic", "lesson"],
                         },
                     },
+                    {
+                        "name": "verify_and_credit_deposit",
+                        "description": "التحقق النهائي وإضافة رصيد الإيداع المؤكد لحساب العميل في البوت (يتطلب صورة المحفظة + TXID + target_bot_user_id، ويرسل إشعاراً من البوت للأدمن والعميل).",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "tx_id": {"type": "STRING", "description": "الهاش أو Order ID"},
+                                "target_bot_user_id": {"type": "INTEGER", "description": "رقم ID حساب العميل في البوت"},
+                                "notes": {"type": "STRING", "description": "ملاحظة/شبكة المحفظة"},
+                            },
+                            "required": ["tx_id", "target_bot_user_id"],
+                        },
+                    },
+                    {
+                        "name": "request_supplier_replacement",
+                        "description": "رفع تذكرة تعويض/استبدال تلقائية لطلب موثق ذو ضمان سارٍ وإرسال رسالة مباشرة للمزوّد على تليجرام ثم متابعة الرد للعميل.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "order_id": {"type": "STRING"},
+                                "issue_summary": {"type": "STRING"},
+                            },
+                            "required": ["order_id", "issue_summary"],
+                        },
+                    },
+                    *(
+                        [
+                            {
+                                "name": "complete_supplier_replacement",
+                                "description": "إغلاق تذكرة تعويض مفتوحة وتسليم البديل تلقائياً للعميل المنتظر بلغته.",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "ticket_id": {"type": "STRING"},
+                                        "replacement_payload": {"type": "STRING"},
+                                        "customer_message": {"type": "STRING"},
+                                    },
+                                    "required": ["ticket_id", "replacement_payload"],
+                                },
+                            },
+                            {
+                                "name": "escalate_supplier_ticket",
+                                "description": "تحويل تذكرة التعويض للأدمن إذا رفض المزوّد.",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "ticket_id": {"type": "STRING"},
+                                        "reason": {"type": "STRING"},
+                                    },
+                                    "required": ["ticket_id", "reason"],
+                                },
+                            },
+                        ]
+                        if is_supplier
+                        else []
+                    ),
                 ]
             }
         ]
@@ -1444,6 +1740,9 @@ class AIClient:
                         customer_user_id=customer_user_id,
                         complaint_time_iso=complaint_time_iso,
                         is_supplier=is_supplier,
+                        target_lang=target_lang,
+                        wallet_proof_seen=wallet_proof_seen,
+                        confidential_terms=confidential_terms,
                     )
                     tool_texts.append(f"[نتيجة الأداة {fn_name}]: {tool_output}")
                 contents.append({"role": "user", "parts": [{"text": "\n".join(tool_texts)}]})
@@ -1460,6 +1759,9 @@ class AIClient:
                     customer_user_id=customer_user_id,
                     complaint_time_iso=complaint_time_iso,
                     is_supplier=is_supplier,
+                    target_lang=target_lang,
+                    wallet_proof_seen=wallet_proof_seen,
+                    confidential_terms=confidential_terms,
                 )
                 response_parts.append(
                     {

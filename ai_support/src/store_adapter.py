@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import re
 import socket
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -12,7 +13,103 @@ from urllib.parse import quote, urlparse
 
 import httpx
 from bson import ObjectId
-from pymongo import MongoClient
+from pymongo import MongoClient, ReturnDocument
+
+_EVM_PUBLIC_RPCS: dict[str, tuple[str, dict[str, tuple[str, int]]]] = {
+    "bsc": (
+        "https://bsc-dataseed.binance.org/",
+        {
+            "0x55d398326f99059ff775485246999027b3197955": ("USDT", 18),
+            "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d": ("USDC", 18),
+        },
+    ),
+    "opbnb": (
+        "https://opbnb-mainnet-rpc.bnbchain.org",
+        {"0x9e5aac1ba1a2e6aed6b32689dfcf62a509ca96f3": ("USDT", 18)},
+    ),
+    "polygon": (
+        "https://polygon-rpc.com",
+        {
+            "0xc2132d05d31c914a87c6611c10748aeb04b58e8f": ("USDT", 6),
+            "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359": ("USDC", 6),
+        },
+    ),
+    "arbitrum": (
+        "https://arb1.arbitrum.io/rpc",
+        {
+            "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9": ("USDT", 6),
+            "0xaf88d065e77c8cc2239327c5edb3a432268e5831": ("USDC", 6),
+        },
+    ),
+    "base": (
+        "https://mainnet.base.org",
+        {"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": ("USDC", 6)},
+    ),
+    "ethereum": (
+        "https://ethereum-rpc.publicnode.com",
+        {
+            "0xdac17f958d2ee523a2206206994597c13d831ec7": ("USDT", 6),
+            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": ("USDC", 6),
+        },
+    ),
+}
+_TRON_USDT_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+_STORE_DEFAULT_SUPPLIERS: dict[str, str] = {
+    "prodseller": "ProdsellerSupport",
+    "insightxpro": "insightXpro_bot",
+}
+
+
+def _normalize_tx_id(tx_id: str) -> str:
+    """Match Lara-store/bot.py normalize_tx_id exactly."""
+    if not tx_id:
+        return ""
+    s = re.sub(r"\s+", "", str(tx_id).strip())
+    s = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]", "", s).lower()
+    if s.startswith("0x"):
+        s = s[2:]
+    if not any(c in s for c in "=/+"):
+        s = re.sub(r"[^a-z0-9]", "", s)
+    return s
+
+
+def _uid_query(uid: Any) -> dict[str, Any]:
+    try:
+        ival = int(uid)
+        return {"$in": [ival, str(ival)]}
+    except Exception:
+        return {"$in": [uid, str(uid)]}
+
+
+def _get_store_wallets(db: Any) -> dict[str, set[str]]:
+    wallets: dict[str, set[str]] = {"evm": set(), "trc20": set(), "ton": set(), "ltc": set(), "sol": set()}
+    try:
+        keys = {
+            "usdt_bep20_address": "evm",
+            "bybit_addr_bep20": "evm",
+            "evm_address": "evm",
+            "polygon_address": "evm",
+            "arbitrum_address": "evm",
+            "base_address": "evm",
+            "usdt_address": "trc20",
+            "bybit_addr_trc20": "trc20",
+            "ton_address": "ton",
+            "ltc_address": "ltc",
+            "usdt_sol_address": "sol",
+            "usdc_sol_address": "sol",
+        }
+        for s in db["settings"].find({"key": {"$in": list(keys.keys())}}, {"key": 1, "value": 1}):
+            val = str(s.get("value") or "").strip()
+            if not val or val == "Not Set":
+                continue
+            fam = keys.get(str(s.get("key") or ""))
+            if fam == "evm":
+                wallets["evm"].add(val.lower())
+            elif fam:
+                wallets[fam].add(val)
+    except Exception:
+        pass
+    return wallets
 
 
 @dataclass(frozen=True)
@@ -938,32 +1035,74 @@ class StoreAdapter:
 
             tx_no_0x = tx_query[2:] if tx_query.lower().startswith("0x") else tx_query
             tx_with_0x = tx_query if tx_query.lower().startswith("0x") else f"0x{tx_query}"
+            tx_norm = _normalize_tx_id(tx_query)
             tx_variants = list(
-                dict.fromkeys([tx_query, tx_no_0x, tx_with_0x, tx_no_0x.lower(), tx_with_0x.lower()])
+                dict.fromkeys([tx_query, tx_norm, tx_no_0x, tx_with_0x, tx_no_0x.lower(), tx_with_0x.lower()])
             )
             tx_in = {"$in": tx_variants}
+            already_credited = False
+            tail = tx_norm[-20:] if len(tx_norm) > 20 else tx_norm
+            tail_rx = {"$regex": re.escape(tail), "$options": "i"} if len(tail) >= 10 else None
 
-            for doc in db["used_transactions"].find(
-                {"$or": [{"transaction_id": tx_in}, {"display_transaction_id": tx_in}]}
-            ).limit(5):
+            used_q: list[dict[str, Any]] = [{"transaction_id": tx_in}, {"display_transaction_id": tx_in}]
+            if tail_rx:
+                used_q.extend([{"transaction_id": tail_rx}, {"remark": tail_rx}])
+            seen_used: set[str] = set()
+            for doc in db["used_transactions"].find({"$or": used_q}).limit(6):
+                did = str(doc.get("_id") or doc.get("transaction_id"))
+                if did in seen_used:
+                    continue
+                seen_used.add(did)
+                already_credited = True
+                adm_by = doc.get("manual_assigned_by") or doc.get("by_admin")
+                st_lbl = f"credited_by_admin({adm_by})" if adm_by else "credited/used"
                 _record(
                     "used_transactions",
                     str(doc.get("display_transaction_id") or doc.get("transaction_id") or tx_query),
                     doc.get("user_id"),
                     doc.get("amount"),
                     doc.get("method"),
-                    "credited/used",
+                    st_lbl,
+                    _format_ts(doc.get("created_at") or doc.get("used_at"), doc.get("_id")),
+                )
+
+            for doc in db["claimed_hashes"].find({"transaction_id": tx_in}).limit(5):
+                _record(
+                    "claimed_hashes",
+                    str(doc.get("transaction_id") or tx_query),
+                    doc.get("user_id"),
+                    "",
+                    "in_progress_claim",
+                    "claimed_in_bot",
                     _format_ts(doc.get("created_at"), doc.get("_id")),
                 )
 
+            bl_q: list[dict[str, Any]] = [{"note": tx_query}]
+            if tail_rx:
+                bl_q.append({"note": tail_rx})
+            for doc in db["balance_logs"].find({"$or": bl_q}).limit(5):
+                already_credited = True
+                _record(
+                    "balance_logs",
+                    str(doc.get("note") or tx_query)[:80],
+                    doc.get("user_id"),
+                    doc.get("amount"),
+                    f"Admin Balance Log ({doc.get('type', 'manual')}, admin={doc.get('by_admin', '?')})",
+                    "credited_in_balance_logs",
+                    _format_ts(doc.get("date"), doc.get("_id")),
+                )
+
             for doc in db["onchain_claims"].find({"tx": tx_in}).limit(5):
+                is_done = str(doc.get("done") or "").lower() in ("true", "1") or doc.get("done") is True
+                if is_done:
+                    already_credited = True
                 _record(
                     "onchain_claims",
                     str(doc.get("tx") or tx_query),
                     doc.get("user_id"),
                     doc.get("amount"),
                     f"{doc.get('chain', '')} {doc.get('token', '')}".strip(),
-                    "completed" if doc.get("done") else "pending_claim",
+                    f"completed_by_admin({doc.get('done_by', '')})" if is_done else "pending_claim",
                     _format_ts(doc.get("at"), doc.get("_id")),
                 )
 
@@ -991,15 +1130,34 @@ class StoreAdapter:
                     _format_ts(doc.get("timestamp"), doc.get("_id")),
                 )
 
-            for doc in db["pending_deposits"].find({"pending_id": tx_in}).limit(3):
+            for doc in db["pending_deposits"].find(
+                {"$or": [{"pending_id": tx_in}, {"tx_id_detected": tx_in}]}
+            ).limit(3):
+                p_st = str(doc.get("status") or "pending").lower()
+                if p_st in ("completed", "approved"):
+                    already_credited = True
                 _record(
                     "pending_deposits",
                     str(doc.get("pending_id") or tx_query),
                     doc.get("user_id"),
-                    doc.get("unique_amount_usd") or doc.get("base_amount_usd"),
+                    doc.get("credited_amount_usd") or doc.get("unique_amount_usd") or doc.get("base_amount_usd"),
                     doc.get("coin"),
-                    str(doc.get("status") or "pending"),
-                    _format_ts(doc.get("created_at"), doc.get("_id")),
+                    p_st,
+                    _format_ts(doc.get("completed_at") or doc.get("created_at"), doc.get("_id")),
+                )
+
+            for doc in db["ai_deposit_ops"].find({"$or": [{"tx_id": tx_in}, {"norm_tx": tx_norm}]}).limit(3):
+                op_st = str(doc.get("status") or "")
+                if op_st in ("credited", "fallback_credited", "already_credited"):
+                    already_credited = True
+                _record(
+                    "ai_deposit_ops",
+                    str(doc.get("tx_id") or tx_query),
+                    doc.get("target_user_id"),
+                    doc.get("amount_usd"),
+                    doc.get("method_label") or "ai_bot_credit",
+                    op_st,
+                    _format_ts(doc.get("updated_at") or doc.get("created_at"), doc.get("_id")),
                 )
 
             for doc in db["ai_tx_claims"].find({"tx_id": tx_in}).limit(3):
@@ -1013,89 +1171,11 @@ class StoreAdapter:
                     _format_ts(doc.get("created_at"), doc.get("_id")),
                 )
 
-            onchain_check: dict[str, Any] = {}
-            invalid_or_not_found = False
-            if tx_query.lower().startswith("0x"):
-                if len(tx_query) != 66:
-                    invalid_or_not_found = True
-                    onchain_check = {"chain": "EVM", "confirmed": False, "note": "طول الـ TXID غير صحيح"}
-                else:
-                    try:
-                        with httpx.Client(timeout=6.0) as rpc:
-                            r = rpc.post(
-                                "https://bsc-dataseed.binance.org/",
-                                json={
-                                    "jsonrpc": "2.0",
-                                    "id": 1,
-                                    "method": "eth_getTransactionReceipt",
-                                    "params": [tx_with_0x.lower()],
-                                },
-                            )
-                            data = r.json().get("result")
-                            if data:
-                                transfer_sig = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
-                                actual_recipient = ""
-                                token_contract = str(data.get("to") or "")
-                                for lg in data.get("logs") or []:
-                                    topics = lg.get("topics") or []
-                                    if len(topics) >= 3 and str(topics[0]).lower() == transfer_sig:
-                                        actual_recipient = "0x" + str(topics[2])[-40:]
-                                        token_contract = str(lg.get("address") or token_contract)
-                                        break
-                                onchain_check = {
-                                    "chain": "BSC",
-                                    "confirmed": data.get("status") == "0x1",
-                                    "block_number": int(data.get("blockNumber", "0x0"), 16),
-                                    "actual_recipient_wallet": actual_recipient or token_contract,
-                                    "token_contract": token_contract,
-                                }
-                            else:
-                                invalid_or_not_found = True
-                                onchain_check = {"chain": "BSC", "confirmed": False, "note": "not found on BSC"}
-                    except Exception as exc:
-                        onchain_check = {"chain": "BSC", "error": str(exc)}
-            elif re.fullmatch(r"[0-9a-fA-F]{64}", tx_no_0x):
-                try:
-                    with httpx.Client(timeout=6.0) as rpc:
-                        tron_resp = rpc.post(
-                            "https://api.trongrid.io/wallet/gettransactioninfobyid",
-                            json={"value": tx_no_0x},
-                        )
-                        tron_data = tron_resp.json() if tron_resp.status_code == 200 else {}
-                        if isinstance(tron_data, dict) and tron_data.get("id"):
-                            receipt_res = str((tron_data.get("receipt") or {}).get("result") or "SUCCESS")
-                            onchain_check = {
-                                "chain": "TRON",
-                                "confirmed": receipt_res == "SUCCESS",
-                                "block_number": tron_data.get("blockNumber"),
-                                "receipt_result": receipt_res,
-                            }
-                        else:
-                            ltc_resp = rpc.get(
-                                f"https://api.blockcypher.com/v1/ltc/main/txs/{tx_no_0x}"
-                            )
-                            if ltc_resp.status_code == 200:
-                                ltc_data = ltc_resp.json()
-                                if isinstance(ltc_data, dict) and ltc_data.get("hash"):
-                                    confs = int(ltc_data.get("confirmations") or 0)
-                                    onchain_check = {
-                                        "chain": "LTC",
-                                        "confirmed": confs > 0,
-                                        "confirmations": confs,
-                                        "block_height": ltc_data.get("block_height"),
-                                        "total_satoshis": ltc_data.get("total"),
-                                    }
-                            if not onchain_check:
-                                invalid_or_not_found = True
-                                onchain_check = {
-                                    "chain": "TRON/LTC",
-                                    "confirmed": False,
-                                    "note": "not found on TRON or LTC",
-                                }
-                except Exception as exc:
-                    onchain_check = {"chain": "TRON/LTC", "error": str(exc)}
+            wallets = _get_store_wallets(db)
+            onchain_check = self._verify_onchain_public_sync(tx_query, wallets)
+            invalid_or_not_found = bool(onchain_check.get("definitely_invalid_or_missing"))
 
-            # Reserve/lock valid unclaimed TXID in ai_tx_claims to prevent double-claims/fraud
+            # Never reserve unclaimed non-ours/unconfirmed TXs blindly; reserve only valid/unclaimed for audit
             if not matches and claiming_user_id is not None and not invalid_or_not_found:
                 db["ai_tx_claims"].update_one(
                     {"tx_id": tx_in},
@@ -1111,14 +1191,20 @@ class StoreAdapter:
                     upsert=True,
                 )
 
+            user_ledger: dict[str, Any] = {}
+            if claiming_user_id is not None:
+                user_ledger = self._get_customer_ledger_summary_sync(db, int(claiming_user_id))
+
             return {
                 "configured": True,
                 "found": len(matches) > 0,
+                "already_credited": already_credited,
                 "claiming_user_id": claiming_user_id,
                 "impersonation_alert": impersonation_alert,
                 "invalid_or_not_found_txid": invalid_or_not_found,
                 "matches": matches,
                 "onchain_check": onchain_check,
+                "claiming_user_ledger": user_ledger,
                 "reserved_in_db": not matches and claiming_user_id is not None and not invalid_or_not_found,
             }
         except Exception as exc:
@@ -1127,6 +1213,672 @@ class StoreAdapter:
                 "found": False,
                 "error": f"TXID lookup failed: {exc}",
             }
+
+    @staticmethod
+    def _verify_onchain_public_sync(tx_query: str, wallets: dict[str, set[str]]) -> dict[str, Any]:
+        """Inspect public EVM/TRON/LTC/TON explorers returning exact amount and whether recipient is ours."""
+        tx_q = (tx_query or "").strip()
+        tx_no_0x = tx_q[2:] if tx_q.lower().startswith("0x") else tx_q
+        tx_with_0x = tx_q if tx_q.lower().startswith("0x") else f"0x{tx_q}"
+        transfer_sig = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+        if tx_q.lower().startswith("0x"):
+            if len(tx_q) != 66 or not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_q):
+                return {"chain": "EVM", "confirmed": False, "definitely_invalid_or_missing": True, "note": "طول الـ TXID غير صحيح"}
+            with httpx.Client(timeout=6.0) as rpc:
+                for ch_name, (rpc_url, contracts) in _EVM_PUBLIC_RPCS.items():
+                    try:
+                        r = rpc.post(
+                            rpc_url,
+                            json={"jsonrpc": "2.0", "id": 1, "method": "eth_getTransactionReceipt", "params": [tx_with_0x.lower()]},
+                        )
+                        data = r.json().get("result")
+                        if not isinstance(data, dict):
+                            continue
+                        confirmed = str(data.get("status") or "").lower() == "0x1"
+                        blk = int(data.get("blockNumber", "0x0"), 16)
+                        best_our = None
+                        best_any = None
+                        for lg in data.get("logs") or []:
+                            topics = lg.get("topics") or []
+                            if len(topics) < 3 or str(topics[0]).lower() != transfer_sig:
+                                continue
+                            c_addr = str(lg.get("address") or "").lower()
+                            to_addr = ("0x" + str(topics[2])[-40:]).lower()
+                            meta = contracts.get(c_addr)
+                            token_sym, decimals = meta if meta else ("TOKEN", 18)
+                            try:
+                                raw_val = int(str(lg.get("data") or "0x0"), 16)
+                                amt_val = round(raw_val / (10**decimals), 6) if meta else 0.0
+                            except Exception:
+                                amt_val = 0.0
+                            is_ours = to_addr in wallets.get("evm", set())
+                            rec = {
+                                "chain": ch_name.upper(),
+                                "token": token_sym,
+                                "amount_usd": amt_val if token_sym in ("USDT", "USDC") else 0.0,
+                                "confirmed": confirmed,
+                                "block_number": blk,
+                                "actual_recipient_wallet": to_addr,
+                                "ours": is_ours,
+                                "token_contract": c_addr,
+                            }
+                            if is_ours and (best_our is None or rec["amount_usd"] > best_our["amount_usd"]):
+                                best_our = rec
+                            if best_any is None:
+                                best_any = rec
+                        if best_our:
+                            return best_our
+                        if best_any:
+                            return best_any
+                        return {
+                            "chain": ch_name.upper(),
+                            "confirmed": confirmed,
+                            "block_number": blk,
+                            "actual_recipient_wallet": str(data.get("to") or ""),
+                            "ours": str(data.get("to") or "").lower() in wallets.get("evm", set()),
+                            "amount_usd": 0.0,
+                        }
+                    except Exception:
+                        continue
+            return {"chain": "EVM", "confirmed": False, "definitely_invalid_or_missing": True, "note": "not found on public EVM chains"}
+
+        if re.fullmatch(r"[0-9a-fA-F]{64}", tx_no_0x):
+            with httpx.Client(timeout=6.0) as rpc:
+                try:
+                    ts = rpc.get("https://apilist.tronscanapi.com/api/transaction-info", params={"hash": tx_no_0x})
+                    if ts.status_code == 200:
+                        tj = ts.json()
+                        if isinstance(tj, dict) and (tj.get("hash") or tj.get("contractRet")):
+                            confirmed = bool(tj.get("confirmed", True)) and str(tj.get("contractRet") or "SUCCESS").upper() == "SUCCESS"
+                            trc = tj.get("trc20TransferInfo") or []
+                            if isinstance(trc, dict):
+                                trc = [trc]
+                            for t in trc:
+                                if str(t.get("contract_address") or "").lower() == _TRON_USDT_CONTRACT.lower():
+                                    dec = int(t.get("decimals") or 6)
+                                    amt = round(int(t.get("amount_str") or t.get("amount") or 0) / (10**dec), 6)
+                                    to_addr = str(t.get("to_address") or "")
+                                    return {
+                                        "chain": "TRON (TRC20)",
+                                        "token": "USDT",
+                                        "amount_usd": amt,
+                                        "confirmed": confirmed,
+                                        "actual_recipient_wallet": to_addr,
+                                        "ours": to_addr in wallets.get("trc20", set()),
+                                    }
+                            return {"chain": "TRON", "confirmed": confirmed, "ours": False, "amount_usd": 0.0, "note": "non-USDT TRON tx"}
+                except Exception:
+                    pass
+                try:
+                    ltc_r = rpc.get(f"https://litecoinspace.org/api/tx/{tx_no_0x}")
+                    if ltc_r.status_code == 200:
+                        ld = ltc_r.json()
+                        if isinstance(ld, dict) and ld.get("txid"):
+                            rec_ltc = 0.0
+                            for vo in ld.get("vout") or []:
+                                if vo.get("scriptpubkey_address") in wallets.get("ltc", set()):
+                                    rec_ltc += float(vo.get("value") or 0) / 1e8
+                            return {
+                                "chain": "LTC",
+                                "token": "LTC",
+                                "crypto_amount": round(rec_ltc, 8),
+                                "confirmed": bool((ld.get("status") or {}).get("confirmed")),
+                                "ours": rec_ltc > 0,
+                                "needs_bot_price_lookup": rec_ltc > 0,
+                            }
+                except Exception:
+                    pass
+                try:
+                    ton_r = rpc.get(f"https://tonapi.io/v2/blockchain/transactions/{tx_no_0x}")
+                    if ton_r.status_code == 200:
+                        td = ton_r.json()
+                        if isinstance(td, dict) and td.get("hash"):
+                            return {
+                                "chain": "TON",
+                                "token": "TON",
+                                "confirmed": bool(td.get("success", True)),
+                                "needs_bot_price_lookup": True,
+                            }
+                except Exception:
+                    pass
+            return {"chain": "TRON/LTC/TON", "confirmed": False, "note": "not found on TRON/LTC public APIs; delegate to Bot API"}
+
+        return {"chain": "OFFCHAIN_OR_PAY", "note": "Binance Pay / Bybit / Order ID — verify via Bot API"}
+
+    @staticmethod
+    def _get_customer_ledger_summary_sync(db: Any, user_id: int) -> dict[str, Any]:
+        u = db["users"].find_one({"user_id": _uid_query(user_id)}, {"user_id": 1, "username": 1, "balance": 1, "lang": 1}) or {}
+        deposits: list[dict[str, Any]] = []
+        for d in db["used_transactions"].find({"user_id": _uid_query(user_id)}).sort("_id", -1).limit(5):
+            deposits.append(
+                {
+                    "tx": str(d.get("display_transaction_id") or d.get("transaction_id") or "")[:40],
+                    "amount": d.get("amount"),
+                    "method": d.get("method"),
+                    "at": _format_ts(d.get("created_at") or d.get("used_at"), d.get("_id")),
+                    "admin": d.get("manual_assigned_by") or d.get("by_admin"),
+                }
+            )
+        admin_logs: list[dict[str, Any]] = []
+        for lg in db["balance_logs"].find(
+            {"user_id": _uid_query(user_id), "type": {"$in": ["manual", "compensation", "deposit", "admin"]}}
+        ).sort("_id", -1).limit(5):
+            admin_logs.append(
+                {
+                    "type": lg.get("type"),
+                    "amount": lg.get("amount"),
+                    "new_balance": lg.get("new_balance"),
+                    "note": str(lg.get("note") or "")[:80],
+                    "by_admin": lg.get("by_admin"),
+                    "at": _format_ts(lg.get("date"), lg.get("_id")),
+                }
+            )
+        orders_cnt = db["orders"].count_documents({"user_id": _uid_query(user_id)}) + db["ext_orders"].count_documents({"user_id": _uid_query(user_id)})
+        return {
+            "user_found": bool(u),
+            "bot_balance_usd": u.get("balance", 0),
+            "recent_credited_txs": deposits,
+            "recent_balance_logs": admin_logs,
+            "total_orders": orders_cnt,
+        }
+
+    async def get_customer_financial_and_ticket_context(self, user_id: int) -> dict[str, Any]:
+        if self._mode != "mongodb":
+            return {}
+        return await asyncio.to_thread(self._get_customer_context_sync, int(user_id))
+
+    def _get_customer_context_sync(self, user_id: int) -> dict[str, Any]:
+        try:
+            db = self._get_mongo_db()
+            ac = db["ai_customers"].find_one({"user_id": int(user_id)}, {"wallet_proof_at": 1, "bot_user_id": 1, "known_tx_ids": 1}) or {}
+            linked_uid = int(ac.get("bot_user_id") or user_id)
+            ledger = self._get_customer_ledger_summary_sync(db, linked_uid)
+            tickets: list[dict[str, Any]] = []
+            for t in db["ai_replacement_tickets"].find({"customer_user_id": _uid_query(user_id)}).sort("_id", -1).limit(4):
+                tickets.append(
+                    {
+                        "ticket_id": str(t.get("_id")),
+                        "order_id": str(t.get("order_id") or ""),
+                        "product_name": str(t.get("product_name") or ""),
+                        "status": str(t.get("status") or ""),
+                        "updated_at": str(t.get("updated_at") or ""),
+                    }
+                )
+            return {
+                "bot_user_id": linked_uid,
+                "wallet_proof_uploaded_at": str(ac.get("wallet_proof_at") or ""),
+                "known_tx_ids": list(ac.get("known_tx_ids") or [])[-5:],
+                **ledger,
+                "replacement_tickets": tickets,
+            }
+        except Exception:
+            return {}
+
+    async def verify_and_credit_deposit(
+        self,
+        tx_id: str,
+        target_bot_user_id: int,
+        claiming_chat_id: int,
+        wallet_proof_seen: bool = False,
+        notes: str = "",
+        wait_for_bot_seconds: float = 7.5,
+    ) -> dict[str, Any]:
+        if self._mode != "mongodb":
+            return {"ok": False, "error": "قاعدة البيانات غير متصلة."}
+        return await asyncio.to_thread(
+            self._verify_and_credit_deposit_sync,
+            tx_id.strip(),
+            int(target_bot_user_id),
+            int(claiming_chat_id),
+            bool(wallet_proof_seen),
+            notes.strip(),
+            wait_for_bot_seconds,
+        )
+
+    def _verify_and_credit_deposit_sync(
+        self,
+        tx_id: str,
+        target_bot_user_id: int,
+        claiming_chat_id: int,
+        wallet_proof_seen: bool,
+        notes: str,
+        wait_for_bot_seconds: float,
+    ) -> dict[str, Any]:
+        try:
+            db = self._get_mongo_db()
+            if not tx_id or len(tx_id) < 6 or target_bot_user_id <= 0:
+                return {"ok": False, "error": "بيانات غير مكتملة: يلزم TXID صالح ورقم ID حساب البوت الصحيح."}
+            user_doc = db["users"].find_one({"user_id": _uid_query(target_bot_user_id)}, {"user_id": 1, "username": 1, "balance": 1, "is_banned": 1})
+            if not user_doc:
+                return {"ok": False, "error": f"لم يتم العثور على حساب بوت برقم ID `{target_bot_user_id}`. اطلب من العميل التأكد من دخوله للبوت (/start)."}
+            if int(user_doc.get("is_banned") or 0) == 1:
+                return {"ok": False, "error": f"الحساب `{target_bot_user_id}` محظور ولا يمكن إضافة رصيد له."}
+
+            tx_check = self._lookup_transaction_sync(tx_id, claiming_user_id=claiming_chat_id)
+            if tx_check.get("already_credited") or tx_check.get("impersonation_alert"):
+                return {
+                    "ok": False,
+                    "already_credited": True,
+                    "impersonation_alert": bool(tx_check.get("impersonation_alert")),
+                    "matches": tx_check.get("matches") or [],
+                    "target_user_balance": user_doc.get("balance", 0),
+                    "error": "هذه المعاملة مضافة/مستخدمة مسبقاً! أبلغ العميل بتفاصيل الإضافة الموجودة في matches ولا تضفها مجدداً.",
+                }
+
+            ac = db["ai_customers"].find_one({"user_id": int(claiming_chat_id)}, {"wallet_proof_at": 1}) or {}
+            has_proof = bool(wallet_proof_seen or ac.get("wallet_proof_at"))
+            has_matching_pending = bool(
+                db["pending_deposits"].find_one({"user_id": _uid_query(target_bot_user_id)})
+            )
+            if not has_proof and not has_matching_pending:
+                return {
+                    "ok": False,
+                    "needs_wallet_screenshot": True,
+                    "error": "لم يرسل العميل صورة المحفظة/التحويل بعد. اطلب منه أولاً إرسال صورة التحويل من المحفظة للمطابقة.",
+                }
+
+            onchain = tx_check.get("onchain_check") or {}
+            if onchain.get("confirmed") is False and onchain.get("definitely_invalid_or_missing"):
+                return {"ok": False, "error": "الـ TXID غير صحيح أو غير موجود على الشبكة؛ اطلب من العميل إرسال TXID الصحيح.", "onchain_check": onchain}
+            if "ours" in onchain and onchain.get("ours") is False and onchain.get("confirmed") is True:
+                return {"ok": False, "not_our_wallet": True, "error": "المعاملة مؤكدة لكنها أُرسلت إلى عنوان محفظة لا يخص متجرنا!", "onchain_check": onchain}
+
+            norm_tx = _normalize_tx_id(tx_id)
+            op_id = f"aop_{int(time.time() * 1000)}_{norm_tx[-8:]}"
+            verified_amt = float(onchain.get("amount_usd") or 0.0) if (onchain.get("confirmed") and onchain.get("ours")) else 0.0
+            method_label = f"On-chain ({onchain.get('chain', 'Crypto')}) (AI Support Verified)" if verified_amt >= 0.10 else "AI Support Payment Check"
+            op_doc = {
+                "_id": op_id,
+                "tx_id": tx_id,
+                "norm_tx": norm_tx,
+                "target_user_id": int(target_bot_user_id),
+                "claiming_chat_id": int(claiming_chat_id),
+                "has_wallet_proof": has_proof,
+                "notes": notes[:220],
+                "verified_amount_usd": round(verified_amt, 4),
+                "verified_ours": bool(onchain.get("ours")),
+                "verified_confirmed": bool(onchain.get("confirmed")),
+                "method_label": method_label,
+                "status": "pending",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            db["ai_deposit_ops"].insert_one(op_doc)
+
+            # Give bot.py bridge worker a short window to run native credit_user() + Binance/Bybit checks
+            deadline = time.monotonic() + max(0.0, float(wait_for_bot_seconds))
+            cur_doc = op_doc
+            while time.monotonic() < deadline:
+                latest = db["ai_deposit_ops"].find_one({"_id": op_id}) or cur_doc
+                cur_doc = latest
+                st = str(latest.get("status") or "")
+                if st in ("credited", "already_credited", "not_found", "not_ours", "rejected"):
+                    return {
+                        "ok": st == "credited",
+                        "status": st,
+                        "handled_by": "lara_store_bot",
+                        "amount_usd": latest.get("amount_usd"),
+                        "new_balance": latest.get("new_balance"),
+                        "target_user_id": int(target_bot_user_id),
+                        "tx_id": tx_id,
+                        "error": latest.get("error", ""),
+                    }
+                time.sleep(0.6)
+
+            # Fallback only when on-chain proof is 100% confirmed & to our wallet (never invent amounts for Binance/Bybit)
+            if verified_amt >= 0.10 and onchain.get("confirmed") is True and onchain.get("ours") is True:
+                claimed = db["ai_deposit_ops"].find_one_and_update(
+                    {"_id": op_id, "status": "pending"},
+                    {"$set": {"status": "fallback_credited", "amount_usd": round(verified_amt, 4), "updated_at": datetime.now(timezone.utc).isoformat()}},
+                    return_document=ReturnDocument.AFTER,
+                )
+                if not claimed:
+                    latest = db["ai_deposit_ops"].find_one({"_id": op_id}) or {}
+                    return {"ok": latest.get("status") == "credited", "status": latest.get("status"), "amount_usd": latest.get("amount_usd")}
+                try:
+                    db["used_transactions"].insert_one(
+                        {
+                            "transaction_id": norm_tx,
+                            "display_transaction_id": tx_id,
+                            "fingerprint": f"tx:{norm_tx}",
+                            "amount": round(verified_amt, 4),
+                            "user_id": int(target_bot_user_id),
+                            "method": method_label,
+                            "manual_assigned_by": "AI_SUPPORT",
+                            "created_at": int(time.time()),
+                        }
+                    )
+                except Exception:
+                    return {"ok": False, "already_credited": True, "error": "هذه المعاملة مسجلة مسبقاً."}
+                u_after = db["users"].find_one_and_update(
+                    {"user_id": _uid_query(target_bot_user_id)},
+                    {"$inc": {"balance": round(verified_amt, 4)}},
+                    return_document=ReturnDocument.AFTER,
+                ) or {}
+                new_bal = round(float(u_after.get("balance") or verified_amt), 4)
+                db["balance_logs"].insert_one(
+                    {
+                        "user_id": int(target_bot_user_id),
+                        "type": "deposit",
+                        "amount": round(verified_amt, 4),
+                        "old_balance": round(new_bal - verified_amt, 4),
+                        "new_balance": new_bal,
+                        "balance_source": "ai_support_fallback",
+                        "note": tx_id,
+                        "by_admin": "AI_SUPPORT",
+                        "date": datetime.now(timezone.utc),
+                    }
+                )
+                db["pending_deposits"].update_many(
+                    {"user_id": _uid_query(target_bot_user_id), "status": "pending"},
+                    {"$set": {"status": "completed", "tx_id_detected": norm_tx, "credited_amount_usd": round(verified_amt, 4)}},
+                )
+                return {
+                    "ok": True,
+                    "status": "fallback_credited",
+                    "handled_by": "support_fallback",
+                    "needs_bot_notify": True,
+                    "amount_usd": round(verified_amt, 4),
+                    "new_balance": new_bal,
+                    "target_user_id": int(target_bot_user_id),
+                    "method_label": method_label,
+                    "tx_id": tx_id,
+                }
+
+            db["ai_deposit_ops"].update_one({"_id": op_id, "status": "pending"}, {"$set": {"status": "needs_admin_check"}})
+            return {
+                "ok": False,
+                "status": "needs_admin_check",
+                "error": "تم استلام الإثبات والـ TXID ولكن يتطلب تأكيداً فورياً من إدارة البوت (مثل Binance Pay أو Bybit). سيتم تحويل الحالة للأدمن فوراً.",
+                "needs_escalate": True,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"خطأ أثناء التحقق من الإيداع: {exc}"}
+
+    @staticmethod
+    def _resolve_order_supplier_sync(db: Any, order_id: str, customer_user_id: int) -> dict[str, Any]:
+        """Resolve an order's store source, product, delivered item, warranty state, and supplier Telegram account."""
+        oid = (order_id or "").strip()
+        ord_doc = None
+        source_col = ""
+        for cname in ("ext_orders", "orders", "api_orders"):
+            q: list[dict[str, Any]] = [{"order_id": oid}]
+            if cname == "ext_orders":
+                q.append({"ext_order_id": oid})
+            if ObjectId.is_valid(oid):
+                q.append({"_id": ObjectId(oid)})
+            ord_doc = db[cname].find_one({"$or": q})
+            if ord_doc:
+                source_col = cname
+                break
+        if not ord_doc:
+            return {"ok": False, "error": f"لم يتم العثور على الطلب `{oid}`."}
+
+        sup_uname = ""
+        sup_uid = 0
+        store_name = "LARA STOCK"
+        pname = str(ord_doc.get("product_name") or "")
+        ext_oid = str(ord_doc.get("ext_order_id") or "")
+        raw_codes = ord_doc.get("codes") if "codes" in ord_doc else ord_doc.get("code_delivered")
+        delivered = "\n".join(str(x) for x in raw_codes) if isinstance(raw_codes, list) else str(raw_codes or "")
+
+        if source_col == "ext_orders" and ord_doc.get("store_id"):
+            st_filters: list[dict[str, Any]] = [{"_id": ord_doc["store_id"]}]
+            if ObjectId.is_valid(str(ord_doc["store_id"])):
+                st_filters.append({"_id": ObjectId(str(ord_doc["store_id"]))})
+            st = db["ext_stores"].find_one({"$or": st_filters}) or {}
+            store_name = str(st.get("name") or "API Store")
+            sup_uname = str(st.get("support_username") or "").strip().lstrip("@")
+            if not sup_uname:
+                low_sn = store_name.lower().lstrip("@")
+                for key_part, def_h in _STORE_DEFAULT_SUPPLIERS.items():
+                    if key_part in low_sn:
+                        sup_uname = def_h
+                        break
+                if not sup_uname and store_name.startswith("@"):
+                    sup_uname = store_name.lstrip("@")
+        else:
+            # Local/ChatGPT product -> check admin_ai_rules for product keywords & supplier handles
+            if not pname and ord_doc.get("product_id"):
+                pr = db["products"].find_one({"id": str(ord_doc["product_id"])}, {"name_ar": 1, "name_en": 1}) or {}
+                pname = str(pr.get("name_en") or pr.get("name_ar") or ord_doc.get("product_id"))
+            cfg = db["ai_support_config"].find_one({"_id": "main"}, {"admin_ai_rules": 1}) or {}
+            low_p = pname.lower()
+            for r in cfg.get("admin_ai_rules") or []:
+                rs = str(r)
+                if ("chatgpt" in low_p or "gpt" in low_p or "شات جي بي تي" in rs) and "@" in rs:
+                    m_h = re.findall(r"@([A-Za-z0-9_]{4,})", rs)
+                    if m_h:
+                        sup_uname = m_h[-1]
+                        break
+
+        if sup_uname:
+            rx = {"$regex": f"^{re.escape(sup_uname)}$", "$options": "i"}
+            for col in ("ai_customers", "users"):
+                u_s = db[col].find_one({"username": rx}, {"user_id": 1, "username": 1})
+                if u_s and u_s.get("user_id"):
+                    sup_uid = int(u_s["user_id"])
+                    sup_uname = str(u_s.get("username") or sup_uname).lstrip("@")
+                    break
+
+        return {
+            "ok": True,
+            "source_collection": source_col,
+            "order_id": str(ord_doc.get("order_id") or oid),
+            "ext_order_id": ext_oid,
+            "product_name": pname,
+            "delivered_item": delivered[:220],
+            "store_name": store_name,
+            "supplier_username": sup_uname,
+            "supplier_user_id": sup_uid,
+        }
+
+    async def request_supplier_replacement(
+        self,
+        order_id: str,
+        customer_user_id: int,
+        issue_summary: str,
+        customer_lang: str = "Arabic",
+    ) -> dict[str, Any]:
+        if self._mode != "mongodb":
+            return {"ok": False, "error": "قاعدة البيانات غير متصلة."}
+        return await asyncio.to_thread(
+            self._request_supplier_replacement_sync,
+            order_id.strip(),
+            int(customer_user_id),
+            issue_summary.strip(),
+            customer_lang,
+        )
+
+    def _request_supplier_replacement_sync(
+        self,
+        order_id: str,
+        customer_user_id: int,
+        issue_summary: str,
+        customer_lang: str,
+    ) -> dict[str, Any]:
+        try:
+            db = self._get_mongo_db()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            lookup = self._lookup_mongodb_sync(order_id, complaint_time_iso=now_iso, requesting_user_id=customer_user_id, verification_email="")
+            matched = next((o for o in lookup.orders if o.order_id.lower() == order_id.lower()), None) or (lookup.orders[0] if lookup.orders else None)
+            if not matched:
+                return {"ok": False, "error": f"لم يتم العثور على الطلب `{order_id}`."}
+            if not matched.verified:
+                return {"ok": False, "needs_verification": True, "error": "الطلب مسجل بحساب آخر؛ اطلب إيميل الطلب للتحقق قبل طلب التعويض."}
+            if matched.warranty_expired_at_complaint is True:
+                return {"ok": False, "warranty_expired": True, "error": f"انتهى ضمان الطلب `{matched.order_id}` ({matched.warranty_details})."}
+
+            existing = db["ai_replacement_tickets"].find_one(
+                {"order_id": matched.order_id, "status": {"$in": ["awaiting_supplier", "delivered_to_customer"]}}
+            )
+            if existing:
+                return {
+                    "ok": True,
+                    "already_exists": True,
+                    "ticket_id": str(existing["_id"]),
+                    "status": existing.get("status"),
+                    "message": "تذكرة الاستبدال لهذا الطلب مسجلة مسبقاً وتحت المتابعة.",
+                }
+
+            sup = self._resolve_order_supplier_sync(db, matched.order_id, customer_user_id)
+            if not sup.get("ok") or (not sup.get("supplier_username") and not sup.get("supplier_user_id")):
+                return {
+                    "ok": False,
+                    "needs_escalate": True,
+                    "error": "لم يتم العثور على يوزر مزوّد مرتبط بهذا المنتج؛ حوّل الطلب للأدمن عبر [ESCALATE].",
+                }
+
+            cu = db["ai_customers"].find_one({"user_id": int(customer_user_id)}, {"username": 1}) or db["users"].find_one({"user_id": _uid_query(customer_user_id)}, {"username": 1}) or {}
+            cust_uname = str(cu.get("username") or "").lstrip("@")
+            ticket_id = f"REP_{int(time.time())}_{matched.order_id[-6:]}"
+            ticket = {
+                "_id": ticket_id,
+                "customer_user_id": int(customer_user_id),
+                "customer_username": cust_uname,
+                "customer_lang": customer_lang,
+                "order_id": matched.order_id,
+                "ext_order_id": sup.get("ext_order_id", ""),
+                "product_name": matched.product_name or sup.get("product_name", ""),
+                "delivered_item": sup.get("delivered_item", ""),
+                "issue_summary": issue_summary[:350],
+                "supplier_user_id": int(sup.get("supplier_user_id") or 0),
+                "supplier_username": str(sup.get("supplier_username") or "").lower(),
+                "store_source": sup.get("store_name", ""),
+                "status": "awaiting_supplier",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            db["ai_replacement_tickets"].insert_one(ticket)
+            ref_str = f" | Store Ref: {sup['ext_order_id']}" if sup.get("ext_order_id") else ""
+            supplier_msg = (
+                f"Hello, we have an issue with an order from your store ({sup.get('store_name')}).\n"
+                f"Order: {matched.order_id}{ref_str}\n"
+                f"Product: {ticket['product_name']}\n"
+                f"Delivered item/key: {ticket['delivered_item']}\n"
+                f"Issue: {issue_summary[:280]}\n"
+                "Please check and provide a replacement key/account or solution as soon as possible. Thank you!"
+            )
+            return {
+                "ok": True,
+                "ticket_id": ticket_id,
+                "order_id": matched.order_id,
+                "product_name": ticket["product_name"],
+                "supplier_user_id": ticket["supplier_user_id"],
+                "supplier_username": ticket["supplier_username"],
+                "supplier_message": supplier_msg,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"خطأ أثناء إنشاء تذكرة التعويض: {exc}"}
+
+    async def get_open_replacement_tickets_for_supplier(
+        self, supplier_user_id: int, supplier_username: str = ""
+    ) -> list[dict[str, Any]]:
+        if self._mode != "mongodb":
+            return []
+        return await asyncio.to_thread(
+            self._get_open_replacement_tickets_sync, int(supplier_user_id), supplier_username.strip().lstrip("@").lower()
+        )
+
+    def _get_open_replacement_tickets_sync(self, supplier_user_id: int, supplier_username: str) -> list[dict[str, Any]]:
+        try:
+            db = self._get_mongo_db()
+            or_q: list[dict[str, Any]] = []
+            if supplier_user_id:
+                or_q.append({"supplier_user_id": _uid_query(supplier_user_id)})
+            if supplier_username:
+                or_q.append({"supplier_username": supplier_username.lower()})
+            if not or_q:
+                return []
+            out: list[dict[str, Any]] = []
+            for doc in db["ai_replacement_tickets"].find({"$or": or_q, "status": "awaiting_supplier"}).sort("_id", -1).limit(8):
+                out.append(
+                    {
+                        "ticket_id": str(doc["_id"]),
+                        "order_id": str(doc.get("order_id") or ""),
+                        "product_name": str(doc.get("product_name") or ""),
+                        "delivered_item": str(doc.get("delivered_item") or "")[:120],
+                        "issue_summary": str(doc.get("issue_summary") or ""),
+                        "customer_user_id": doc.get("customer_user_id"),
+                        "customer_lang": doc.get("customer_lang", "Arabic"),
+                        "created_at": str(doc.get("created_at") or ""),
+                    }
+                )
+            return out
+        except Exception:
+            return []
+
+    async def complete_supplier_replacement(
+        self,
+        ticket_id: str,
+        supplier_user_id: int,
+        replacement_payload: str,
+        customer_message: str = "",
+    ) -> dict[str, Any]:
+        if self._mode != "mongodb":
+            return {"ok": False, "error": "قاعدة البيانات غير متصلة."}
+        return await asyncio.to_thread(
+            self._complete_supplier_replacement_sync,
+            ticket_id.strip(),
+            int(supplier_user_id),
+            replacement_payload.strip(),
+            customer_message.strip(),
+        )
+
+    def _complete_supplier_replacement_sync(
+        self,
+        ticket_id: str,
+        supplier_user_id: int,
+        replacement_payload: str,
+        customer_message: str,
+    ) -> dict[str, Any]:
+        try:
+            db = self._get_mongo_db()
+            if not replacement_payload:
+                return {"ok": False, "error": "نص التعويض فارغ."}
+            now_iso = datetime.now(timezone.utc).isoformat()
+            t_before = db["ai_replacement_tickets"].find_one_and_update(
+                {"_id": ticket_id, "status": "awaiting_supplier"},
+                {
+                    "$set": {
+                        "status": "delivered_to_customer",
+                        "replacement_payload": replacement_payload[:1000],
+                        "supplier_reply": replacement_payload[:1000],
+                        "supplier_user_id_actual": int(supplier_user_id),
+                        "updated_at": now_iso,
+                    }
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+            if not t_before:
+                return {"ok": False, "error": f"التذكرة `{ticket_id}` غير موجودة أو تم تسليمها مسبقاً."}
+            return {
+                "ok": True,
+                "ticket_id": ticket_id,
+                "order_id": str(t_before.get("order_id") or ""),
+                "product_name": str(t_before.get("product_name") or ""),
+                "customer_user_id": int(t_before["customer_user_id"]),
+                "customer_username": str(t_before.get("customer_username") or ""),
+                "customer_lang": str(t_before.get("customer_lang") or "Arabic"),
+                "replacement_payload": replacement_payload,
+                "customer_message": customer_message,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"تعذر إغلاق التذكرة: {exc}"}
+
+    async def escalate_supplier_ticket(self, ticket_id: str, reason: str) -> dict[str, Any]:
+        if self._mode != "mongodb":
+            return {"ok": False}
+        def _run() -> dict[str, Any]:
+            db = self._get_mongo_db()
+            res = db["ai_replacement_tickets"].find_one_and_update(
+                {"_id": ticket_id.strip(), "status": "awaiting_supplier"},
+                {"$set": {"status": "escalated", "escalation_reason": reason[:300], "updated_at": datetime.now(timezone.utc).isoformat()}},
+                return_document=ReturnDocument.AFTER,
+            )
+            return {"ok": bool(res), "ticket": res or {}}
+        return await asyncio.to_thread(_run)
 
     async def _lookup_http_api(self, query: str) -> StoreLookupResult:
         if not self._api_url:

@@ -512,6 +512,80 @@ class SupportStorage:
         ).fetchone()
         return (row["value"] or "").strip() if row and row["value"] else ""
 
+    def update_customer_evidence(
+        self,
+        user_id: int,
+        wallet_proof_seen: bool = False,
+        wallet_note: str = "",
+        bot_user_id: Optional[int] = None,
+        tx_id: str = "",
+    ) -> dict[str, object]:
+        """Persist non-expiring payment proofs and linked Bot IDs for a Telegram customer."""
+        uid = int(user_id)
+        key = f"cust_ev_{uid}"
+        cur = self._get_kv_json(key, {})
+        state: dict[str, object] = dict(cur) if isinstance(cur, dict) else {}
+        now_iso = self._now_iso()
+        if wallet_proof_seen:
+            state["wallet_proof_at"] = now_iso
+            if wallet_note:
+                state["wallet_proof_note"] = str(wallet_note)[:220]
+        if bot_user_id is not None and int(bot_user_id) > 0:
+            state["bot_user_id"] = int(bot_user_id)
+        tx_clean = str(tx_id or "").strip()
+        if tx_clean:
+            txs = list(state.get("tx_ids") or []) if isinstance(state.get("tx_ids"), list) else []
+            if tx_clean not in txs:
+                txs.append(tx_clean)
+            state["tx_ids"] = txs[-15:]
+        state["updated_at"] = now_iso
+        payload = json.dumps(state, ensure_ascii=False)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, payload),
+            )
+        if self._mongo_db is not None:
+            try:
+                mongo_upd: dict[str, object] = {"updated_at": now_iso}
+                if wallet_proof_seen:
+                    mongo_upd["wallet_proof_at"] = state.get("wallet_proof_at")
+                    if wallet_note:
+                        mongo_upd["wallet_proof_note"] = state.get("wallet_proof_note")
+                if bot_user_id is not None and int(bot_user_id) > 0:
+                    mongo_upd["bot_user_id"] = int(bot_user_id)
+                if state.get("tx_ids"):
+                    mongo_upd["known_tx_ids"] = state["tx_ids"]
+                self._mongo_db["ai_customers"].update_one(
+                    {"user_id": uid}, {"$set": mongo_upd}, upsert=True
+                )
+            except Exception:
+                pass
+        return state
+
+    def get_customer_evidence(self, user_id: int) -> dict[str, object]:
+        uid = int(user_id)
+        raw = self._get_kv_json(f"cust_ev_{uid}", {})
+        state: dict[str, object] = dict(raw) if isinstance(raw, dict) else {}
+        if not state and self._mongo_db is not None:
+            try:
+                doc = self._mongo_db["ai_customers"].find_one(
+                    {"user_id": uid},
+                    {"wallet_proof_at": 1, "wallet_proof_note": 1, "bot_user_id": 1, "known_tx_ids": 1},
+                ) or {}
+                if doc:
+                    for k in ("wallet_proof_at", "wallet_proof_note", "bot_user_id"):
+                        if doc.get(k) is not None:
+                            state[k] = doc[k]
+                    if doc.get("known_tx_ids"):
+                        state["tx_ids"] = list(doc["known_tx_ids"])
+            except Exception:
+                pass
+        return state
+
     def set_global_ai_enabled(self, enabled: bool) -> None:
         with self._conn:
             self._conn.execute(

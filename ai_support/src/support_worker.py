@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Optional
 
@@ -16,7 +18,13 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 from telethon.tl.types import User
 
-from .ai_client import AIClient, AIClientError, redact_customer_reply, redact_sensitive_text
+from .ai_client import (
+    SAFE_PUBLIC_HANDLES,
+    AIClient,
+    AIClientError,
+    redact_customer_reply,
+    redact_sensitive_text,
+)
 from .config import AppConfig
 from .storage import CustomerState, SupportStorage
 
@@ -56,8 +64,41 @@ class SupportWorker:
         self._ai_sending_chats: dict[int, int] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._running = False
+        self._bot_credit_notify_cb = None
         self._ai.set_telegram_search_callback(self.search_telegram_messages)
         self._ai.set_learn_knowledge_callback(self._save_verified_learning)
+        self._ai.set_send_peer_callback(self._send_peer_from_tool)
+        self._ai.set_bot_notify_callback(self._dispatch_bot_credit_notice)
+
+    def set_bot_credit_notify_callback(self, cb) -> None:
+        self._bot_credit_notify_cb = cb
+
+    async def _dispatch_bot_credit_notice(self, **kwargs) -> None:
+        if self._bot_credit_notify_cb is not None:
+            await self._bot_credit_notify_cb(**kwargs)
+
+    async def _send_peer_from_tool(
+        self,
+        target_uid: int = 0,
+        username: str = "",
+        text: str = "",
+        record_as_ai: bool = True,
+        admin_notice: str = "",
+    ) -> bool:
+        if not text:
+            return False
+        sent_ok = False
+        try:
+            await self.send_manual_reply(target_uid, text, username=username, mark_as_ai=record_as_ai)
+            sent_ok = True
+        except Exception as exc:
+            logger.warning("Failed direct peer send (%s / %s): %s", target_uid, username, exc)
+        if sent_ok and admin_notice:
+            try:
+                await self._on_notify_admin(admin_notice)
+            except Exception:
+                pass
+        return sent_ok
 
     async def _save_verified_learning(self, lesson: str, category: str = "ai_updates") -> dict:
         entry = self._storage.upsert_evolved_lesson(
@@ -352,11 +393,18 @@ class SupportWorker:
         results.extend(self._storage.search_supplier_files(cleaned, limit=5))
         return results
 
-    async def send_manual_reply(self, user_id: int, text: str, username: str = "") -> None:
+    async def send_manual_reply(
+        self,
+        user_id: int,
+        text: str,
+        username: str = "",
+        mark_as_ai: bool = False,
+    ) -> int:
         if not self.is_connected or self._client is None:
             raise RuntimeError("Support account is not connected")
         uname = username.strip().lstrip("@")
         target: int | str = uname if (not user_id or user_id <= 0) and uname else user_id
+        resolved_uid = int(user_id) if (user_id and user_id > 0) else 0
         if isinstance(target, int) and target > 0:
             try:
                 await self._client.get_input_entity(target)
@@ -369,16 +417,38 @@ class SupportWorker:
                     target = uname
                 else:
                     await self._client.get_dialogs(limit=200)
-        sent = await self._client.send_message(target, text)
-        real_uid = int(getattr(sent, "chat_id", None) or user_id or 0)
-        if real_uid <= 0 and isinstance(target, str):
+        if resolved_uid <= 0 and isinstance(target, str):
             try:
                 ent = await self._client.get_entity(target)
-                real_uid = int(getattr(ent, "id", 0) or 0)
+                resolved_uid = int(getattr(ent, "id", 0) or 0)
+                if resolved_uid > 0:
+                    target = resolved_uid
             except Exception:
                 pass
-        if real_uid > 0:
-            self._storage.add_message(real_uid, "assistant", text, tg_msg_id=sent.id)
+
+        if mark_as_ai and resolved_uid > 0:
+            self._ai_sending_chats[resolved_uid] = self._ai_sending_chats.get(resolved_uid, 0) + 1
+        try:
+            sent = await self._client.send_message(target, text)
+            real_uid = int(getattr(sent, "chat_id", None) or resolved_uid or user_id or 0)
+            if real_uid <= 0 and isinstance(target, str):
+                try:
+                    ent = await self._client.get_entity(target)
+                    real_uid = int(getattr(ent, "id", 0) or 0)
+                except Exception:
+                    pass
+            if real_uid > 0:
+                if mark_as_ai:
+                    self._storage.record_ai_sent_id(real_uid, getattr(sent, "id", None))
+                self._storage.add_message(real_uid, "assistant", text, tg_msg_id=sent.id)
+            return real_uid
+        finally:
+            if mark_as_ai and resolved_uid > 0:
+                rem = self._ai_sending_chats.get(resolved_uid, 1) - 1
+                if rem <= 0:
+                    self._ai_sending_chats.pop(resolved_uid, None)
+                else:
+                    self._ai_sending_chats[resolved_uid] = rem
 
     async def _handle_outgoing_message(self, event: events.NewMessage.Event) -> None:
         """Record manual replies typed by the human owner and pause AI for 3 minutes."""
@@ -487,8 +557,22 @@ class SupportWorker:
                 if isinstance(raw_bytes, (bytes, bytearray)) and 0 < len(raw_bytes) <= 4 * 1024 * 1024:
                     b64 = base64.b64encode(bytes(raw_bytes)).decode("ascii")
                     self._pending_images[user_id] = (b64, "image/jpeg")
+                    self._storage.update_customer_evidence(
+                        user_id,
+                        wallet_proof_seen=True,
+                        wallet_note=text[:180] or "uploaded_photo",
+                    )
             except Exception as exc:
                 logger.warning("Failed to download incoming photo from %s: %s", user_id, exc)
+
+        if text:
+            m_tx = re.search(r"\b(?:0x)?[0-9a-fA-F]{64}\b", text)
+            m_bot_id = re.search(r"\b(\d{6,15})\b", text)
+            if m_tx or ("id" in text.lower() and m_bot_id):
+                self._storage.update_customer_evidence(
+                    user_id,
+                    tx_id=m_tx.group(0) if m_tx else "",
+                )
 
         if event.message.document:
             await self._maybe_index_document(event.message, user_id, username, full_name)
@@ -600,7 +684,16 @@ class SupportWorker:
         catalog_snapshot = self._storage.get_catalog_snapshot()
         preferred_model = self._storage.get_support_model_pref()
         supplier_ids = set(self._storage.get_supplier_user_ids())
-        is_supplier = user_id in supplier_ids
+        supplier_handles = {
+            h.strip().lstrip("@").lower()
+            for h in confidential_terms
+            if h.strip() and h.strip().lstrip("@").lower() not in SAFE_PUBLIC_HANDLES
+        }
+        cust_uname_low = (customer.username or "").strip().lstrip("@").lower()
+        is_supplier = (user_id in supplier_ids) or (bool(cust_uname_low) and cust_uname_low in supplier_handles)
+        if is_supplier and user_id not in supplier_ids:
+            supplier_ids.add(user_id)
+            self._storage.set_supplier_user_ids(sorted(supplier_ids))
         complaint_time_iso = ""
         for msg in reversed(history):
             if msg.role == "user":

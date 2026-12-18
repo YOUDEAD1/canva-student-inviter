@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 from datetime import datetime, timezone
 from typing import Optional
@@ -38,9 +39,58 @@ class MongoWorkerRunner:
             on_notify_admin=self._notify_admins,
             on_escalate=self._handle_escalation,
         )
+        self._worker.set_bot_credit_notify_callback(self._notify_bot_credit_fallback)
         self._active_session: str = ""
         self._running = False
         self._tick_count = 0
+
+    async def _notify_bot_credit_fallback(
+        self,
+        target_uid: int,
+        amount_usd: float,
+        tx_id: str,
+        method_label: str,
+        new_balance: float,
+    ) -> None:
+        """Send Store Bot user receipt & Admin alert when fallback credit executes outside bot.py."""
+        url = f"https://api.telegram.org/bot{self._config.tg_bot_token}/sendMessage"
+        try:
+            u_doc = await asyncio.to_thread(
+                lambda: self._db["users"].find_one({"user_id": int(target_uid)}, {"lang": 1, "username": 1}) or {}
+            )
+            u_lang = str(u_doc.get("lang") or "ar").lower()
+            if u_lang == "en":
+                user_msg = (
+                    f"✅ <b>Deposit Confirmed!</b>\n\n"
+                    f"💰 Added: <b>+${amount_usd:.2f}</b>\n"
+                    f"💼 Current Balance: <b>${new_balance:.2f}</b>\n"
+                    f"🆔 TX: <code>{html.escape(tx_id[:60])}</code>"
+                )
+            else:
+                user_msg = (
+                    f"✅ <b>تم تأكيد شحن رصيدك بنجاح!</b>\n\n"
+                    f"💰 المبلغ المضاف: <b>+${amount_usd:.2f}</b>\n"
+                    f"💼 رصيدك الحالي: <b>${new_balance:.2f}</b>\n"
+                    f"🆔 المعاملة: <code>{html.escape(tx_id[:60])}</code>"
+                )
+            await self._http.post(url, json={"chat_id": int(target_uid), "text": user_msg, "parse_mode": "HTML"})
+        except Exception as exc:
+            logger.warning("Failed customer bot credit notice for %s: %s", target_uid, exc)
+
+        adm_msg = (
+            f"✅ <b>تمت إضافة الرصيد عبر الدعم الذكي (من البوت)</b>\n\n"
+            f"👤 العميل: <code>{int(target_uid)}</code>\n"
+            f"💰 المبلغ المضاف: <b>+${amount_usd:.2f}</b>\n"
+            f"💼 الرصيد الجديد: <b>${new_balance:.2f}</b>\n"
+            f"💳 الطريقة: {html.escape(method_label)}\n"
+            f"🆔 TX: <code>{html.escape(tx_id[:70])}</code>"
+        )
+        admin_ids = await asyncio.to_thread(self._get_all_admin_ids)
+        for admin_id in admin_ids:
+            try:
+                await self._http.post(url, json={"chat_id": admin_id, "text": adm_msg, "parse_mode": "HTML"})
+            except Exception:
+                pass
 
     def _get_all_admin_ids(self) -> list[int]:
         ids: set[int] = set(self._config.admin_user_ids)
@@ -171,16 +221,23 @@ class MongoWorkerRunner:
 
             terms: list[str] = []
             handles: set[str] = {"modymatar", "yakuzac4shoficial", "prodsellersupport"}
-            for st in self._db["ext_stores"].find({}, {"name": 1, "base_url": 1}):
+            for st in self._db["ext_stores"].find({}, {"name": 1, "base_url": 1, "support_username": 1}):
                 nm = str(st.get("name") or "").strip().lstrip("@")
                 if nm:
                     terms.append(nm)
                     if " " not in nm:
                         handles.add(nm.lower())
+                sup_u = str(st.get("support_username") or "").strip().lstrip("@")
+                if sup_u:
+                    terms.append(sup_u)
+                    handles.add(sup_u.lower())
                 host = (_urlparse(str(st.get("base_url") or "")).hostname or "").strip().lower()
                 if host:
                     terms.append(host)
                     terms.append(host.split(".")[0])
+            for tk in self._db["ai_replacement_tickets"].find({"status": "awaiting_supplier"}, {"supplier_username": 1, "supplier_user_id": 1}):
+                if tk.get("supplier_username"):
+                    handles.add(str(tk["supplier_username"]).strip().lstrip("@").lower())
             for r in rules_list:
                 for m in _re.finditer(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_]{4,})", r):
                     h = m.group(1)
@@ -188,6 +245,9 @@ class MongoWorkerRunner:
                     handles.add(h.lower())
             self._storage.set_confidential_terms(terms)
             sup_ids: list[int] = []
+            for tk in self._db["ai_replacement_tickets"].find({"status": "awaiting_supplier"}, {"supplier_user_id": 1}):
+                if tk.get("supplier_user_id"):
+                    sup_ids.append(int(tk["supplier_user_id"]))
             if handles:
                 rx_list = [{"username": {"$regex": f"^{_re.escape(h)}$", "$options": "i"}} for h in handles]
                 for col in ("ai_customers", "users"):
