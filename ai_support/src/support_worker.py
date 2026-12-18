@@ -57,6 +57,13 @@ class SupportWorker:
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._running = False
         self._ai.set_telegram_search_callback(self.search_telegram_messages)
+        self._ai.set_learn_knowledge_callback(self._save_verified_learning)
+
+    async def _save_verified_learning(self, lesson: str, category: str = "ai_updates") -> dict:
+        entry = self._storage.upsert_evolved_lesson(
+            lesson, category=category, scope="public", source="support_web"
+        )
+        return entry or {}
 
     @property
     def is_connected(self) -> bool:
@@ -197,7 +204,9 @@ class SupportWorker:
             examples = self._storage.get_recent_support_examples(limit=12)
             if examples:
                 try:
-                    style_summary = await self._ai.summarize_support_style(examples)
+                    style_summary = await self._ai.summarize_support_style(
+                        examples, admin_rules=self._storage.get_admin_ai_rules()
+                    )
                     if style_summary:
                         self._storage.set_learned_style(style_summary)
                 except AIClientError as exc:
@@ -413,15 +422,44 @@ class SupportWorker:
             combined = " | ".join(trailing_owner) if trailing_owner else text
             if len(combined) >= 8 and combined.lower() not in {"ok", "okay", "ty", "hi", "hello", "تمام"}:
                 count = self._storage.record_learning_example(last_user, combined)
+                prev_ai = self._storage.get_last_ai_reply(chat_id).strip()
+                try:
+                    asyncio.create_task(self._evolve_from_owner_bg(last_user, prev_ai, combined))
+                except RuntimeError:
+                    pass
                 if count > 0 and count % 3 == 0:
-                    asyncio.create_task(self._refresh_learned_style_bg())
+                    try:
+                        asyncio.create_task(self._refresh_learned_style_bg())
+                    except RuntimeError:
+                        pass
+
+    async def _evolve_from_owner_bg(self, last_user: str, prev_ai: str, owner_reply: str) -> None:
+        try:
+            res = await self._ai.distill_evolution_lesson(
+                last_user,
+                prev_ai,
+                owner_reply,
+                admin_rules=self._storage.get_admin_ai_rules(),
+                confidential_terms=self._storage.get_confidential_terms(),
+            )
+            if res and res.get("lesson"):
+                self._storage.upsert_evolved_lesson(
+                    res["lesson"],
+                    category=res.get("category", "policy_lesson"),
+                    scope="public",
+                    source="owner_correction",
+                )
+        except Exception as exc:
+            logger.debug("Background evolution distillation skipped: %s", exc)
 
     async def _refresh_learned_style_bg(self) -> None:
         try:
             examples = self._storage.get_learning_examples()
             if not examples:
                 return
-            summary = await self._ai.summarize_support_style(examples[-15:])
+            summary = await self._ai.summarize_support_style(
+                examples[-15:], admin_rules=self._storage.get_admin_ai_rules()
+            )
             if summary:
                 self._storage.set_learned_style(summary)
         except Exception as exc:
@@ -558,6 +596,9 @@ class SupportWorker:
         learned_style = self._storage.get_learned_style()
         admin_rules = self._storage.get_admin_ai_rules()
         confidential_terms = self._storage.get_confidential_terms()
+        evolved_knowledge = self._storage.get_evolved_knowledge(include_admin_only=False)
+        catalog_snapshot = self._storage.get_catalog_snapshot()
+        preferred_model = self._storage.get_support_model_pref()
         supplier_ids = set(self._storage.get_supplier_user_ids())
         is_supplier = user_id in supplier_ids
         complaint_time_iso = ""
@@ -580,6 +621,9 @@ class SupportWorker:
                 is_supplier=is_supplier,
                 confidential_terms=confidential_terms,
                 customer_username=customer.username or "",
+                evolved_knowledge=evolved_knowledge,
+                catalog_snapshot=catalog_snapshot,
+                preferred_model=preferred_model,
             )
         except AIClientError as exc:
             logger.error("AI generation failed for user %s: %s", user_id, exc)

@@ -40,6 +40,7 @@ class MongoWorkerRunner:
         )
         self._active_session: str = ""
         self._running = False
+        self._tick_count = 0
 
     def _get_all_admin_ids(self) -> list[int]:
         ids: set[int] = set(self._config.admin_user_ids)
@@ -132,6 +133,36 @@ class MongoWorkerRunner:
         if "admin_ai_rules" in cfg:
             rules_list = [str(r).strip() for r in (cfg.get("admin_ai_rules") or []) if str(r).strip()]
             self._storage.set_admin_ai_rules(rules_list)
+
+        # 2d. Sync active model preference & evolved knowledge bidirectionally (merge unique lessons)
+        remote_model = str(cfg.get("support_gemini_model") or "auto").strip()
+        self._storage.set_support_model_pref(remote_model)
+        try:
+            remote_ek = [x for x in (cfg.get("evolved_knowledge") or []) if isinstance(x, dict) and str(x.get("lesson") or "").strip()]
+            local_ek = self._storage.get_evolved_knowledge(include_admin_only=True)
+            seen_ek: set[str] = set()
+            merged_ek: list[dict] = []
+            for item in [*remote_ek, *local_ek]:
+                key_norm = " ".join(str(item.get("lesson") or "").lower().split())[:60]
+                if not key_norm or key_norm in seen_ek:
+                    continue
+                seen_ek.add(key_norm)
+                merged_ek.append(item)
+            merged_ek = merged_ek[-40:]
+            if merged_ek != local_ek:
+                self._storage.set_evolved_knowledge(merged_ek, sync_mongo=(len(merged_ek) > len(remote_ek)))
+        except Exception:
+            pass
+
+        # 2e. Periodically refresh live store catalog snapshot (every ~60s)
+        self._tick_count += 1
+        if self._tick_count == 1 or self._tick_count % 12 == 0:
+            try:
+                snap = await self._ai._store_adapter.get_catalog_snapshot()
+                if snap:
+                    self._storage.set_catalog_snapshot(snap)
+            except Exception:
+                pass
 
         # 2c. Sync confidential supplier @handles / external store names & supplier user IDs
         try:

@@ -699,6 +699,49 @@ class StoreAdapter:
         except Exception as exc:
             return {"configured": True, "error": str(exc), "products": []}
 
+    async def get_catalog_snapshot(self, max_items: int = 28) -> str:
+        """Build a compact non-secret snapshot of visible products & AI plans currently sold."""
+        if self._mode != "mongodb":
+            return ""
+        return await asyncio.to_thread(self._get_catalog_snapshot_sync, max_items)
+
+    def _get_catalog_snapshot_sync(self, max_items: int = 28) -> str:
+        try:
+            db = self._get_mongo_db()
+            lines: list[str] = []
+            for p in db["products"].find(
+                {"is_hidden": {"$ne": True}},
+                {"id": 1, "name_ar": 1, "name_en": 1, "price": 1, "is_manual": 1},
+            ).sort("_id", -1).limit(14):
+                pid = p.get("id")
+                name = str(p.get("name_en") or p.get("name_ar") or pid or "").strip()
+                if not name:
+                    continue
+                cnt = db["product_stock"].count_documents(
+                    {"product_id": {"$in": [pid, str(pid)]}, "is_sold": {"$ne": True}}
+                )
+                avail = "متوفر" if (p.get("is_manual") or cnt > 0) else "نفد"
+                lines.append(f"- {name} (${p.get('price', '?')}, {avail})")
+            for ep in db["ext_products"].find(
+                {"hidden": {"$ne": True}},
+                {"name": 1, "sell_price": 1, "stock": 1, "unlimited": 1},
+            ).sort("_id", -1).limit(max(6, max_items - len(lines))):
+                nm = str(ep.get("name") or "").strip()
+                if not nm:
+                    continue
+                st = "متوفر" if (ep.get("unlimited") or ep.get("stock") is None or int(ep.get("stock") or 0) > 0) else "نفد"
+                lines.append(f"- {nm} (${ep.get('sell_price', '?')}, {st})")
+            for cp in db["cgpt_products"].find(
+                {"is_hidden": {"$ne": True}},
+                {"name": 1, "price": 1},
+            ).limit(5):
+                nm = str(cp.get("name") or "").strip()
+                if nm:
+                    lines.append(f"- {nm} (${cp.get('price', '?')}, ChatGPT)")
+            return "\n".join(lines[:max_items])
+        except Exception:
+            return ""
+
     async def get_store_info(
         self, user_query: str = "", requesting_user_id: Optional[int] = None
     ) -> dict[str, Any]:

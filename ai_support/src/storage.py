@@ -95,18 +95,36 @@ class SupportStorage:
                         )
             cfg = self._mongo_db["ai_support_config"].find_one(
                 {"_id": "main"},
-                {"learned_style": 1, "learned_examples": 1, "admin_ai_rules": 1, "ai_sent_msg_ids": 1, "human_sent_msg_ids": 1, "ai_tracked_min": 1},
+                {
+                    "learned_style": 1,
+                    "learned_examples": 1,
+                    "admin_ai_rules": 1,
+                    "evolved_knowledge": 1,
+                    "support_gemini_model": 1,
+                    "ai_sent_msg_ids": 1,
+                    "human_sent_msg_ids": 1,
+                    "ai_tracked_min": 1,
+                },
             )
             if cfg:
                 if cfg.get("learned_style") and not self.get_learned_style():
                     self.set_learned_style(str(cfg["learned_style"]))
-                for kv_key in ("ai_sent_msg_ids", "human_sent_msg_ids", "ai_tracked_min", "learned_examples", "admin_ai_rules"):
+                for kv_key in (
+                    "ai_sent_msg_ids",
+                    "human_sent_msg_ids",
+                    "ai_tracked_min",
+                    "learned_examples",
+                    "admin_ai_rules",
+                    "evolved_knowledge",
+                    "support_gemini_model",
+                ):
                     val = cfg.get(kv_key)
                     if val and not self._conn.execute("SELECT 1 FROM kv_store WHERE key = ?", (kv_key,)).fetchone():
+                        raw_val = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
                         with self._conn:
                             self._conn.execute(
                                 "INSERT OR IGNORE INTO kv_store (key, value) VALUES (?, ?)",
-                                (kv_key, json.dumps(val, ensure_ascii=False)),
+                                (kv_key, raw_val),
                             )
         except Exception:
             pass
@@ -336,6 +354,164 @@ class SupportStorage:
         raw = self._get_kv_json("supplier_user_ids", [])
         return [int(x) for x in raw if str(x).lstrip("-").isdigit()] if isinstance(raw, list) else []
 
+    def set_evolved_knowledge(self, items: list[dict], sync_mongo: bool = True) -> None:
+        normalized: list[dict[str, str]] = []
+        for idx, it in enumerate(items or []):
+            if isinstance(it, str):
+                txt = " ".join(it.split())[:380]
+                if not txt:
+                    continue
+                normalized.append(
+                    {
+                        "id": f"k{idx + 1}",
+                        "date": self._now_iso()[:10],
+                        "category": "general",
+                        "scope": "public",
+                        "source": "sync",
+                        "lesson": txt,
+                    }
+                )
+            elif isinstance(it, dict):
+                txt = " ".join(str(it.get("lesson") or "").split())[:380]
+                if not txt:
+                    continue
+                sc = str(it.get("scope") or "public").strip().lower()
+                normalized.append(
+                    {
+                        "id": str(it.get("id") or f"k{idx + 1}"),
+                        "date": str(it.get("date") or self._now_iso()[:10])[:10],
+                        "category": str(it.get("category") or "general")[:32],
+                        "scope": sc if sc in {"public", "admin_only"} else "public",
+                        "source": str(it.get("source") or "auto")[:24],
+                        "lesson": txt,
+                    }
+                )
+        normalized = normalized[-40:]
+        payload = json.dumps(normalized, ensure_ascii=False)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('evolved_knowledge', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (payload,),
+            )
+        if sync_mongo and self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_support_config"].update_one(
+                    {"_id": "main"}, {"$set": {"evolved_knowledge": normalized}}, upsert=True
+                )
+            except Exception:
+                pass
+
+    def get_evolved_knowledge(self, include_admin_only: bool = False) -> list[dict[str, str]]:
+        raw = self._get_kv_json("evolved_knowledge", [])
+        if not raw and self._mongo_db is not None:
+            try:
+                cfg = self._mongo_db["ai_support_config"].find_one({"_id": "main"}, {"evolved_knowledge": 1}) or {}
+                raw = cfg.get("evolved_knowledge") or []
+                if isinstance(raw, list) and raw:
+                    self.set_evolved_knowledge(raw, sync_mongo=False)
+            except Exception:
+                raw = []
+        out: list[dict[str, str]] = []
+        if not isinstance(raw, list):
+            return out
+        for it in raw:
+            if not isinstance(it, dict) or not str(it.get("lesson") or "").strip():
+                continue
+            sc = str(it.get("scope") or "public").lower()
+            if not include_admin_only and sc == "admin_only":
+                continue
+            out.append({k: str(v) for k, v in it.items()})
+        return out
+
+    def upsert_evolved_lesson(
+        self,
+        lesson: str,
+        category: str = "general",
+        scope: str = "public",
+        source: str = "auto",
+    ) -> dict[str, str] | None:
+        """Add or update a durable timestamped lesson without duplicates."""
+        cleaned = " ".join((lesson or "").split())[:380]
+        if len(cleaned) < 12:
+            return None
+        sc = scope.lower().strip() if scope else "public"
+        if sc not in {"public", "admin_only"}:
+            sc = "public"
+        current = self.get_evolved_knowledge(include_admin_only=True)
+        new_words = set(cleaned.lower().split())
+        new_entry = {
+            "id": f"k_{int(datetime.now(timezone.utc).timestamp() * 1000) % 100000000}",
+            "date": self._now_iso()[:10],
+            "category": (category or "general").strip()[:32],
+            "scope": sc,
+            "source": (source or "auto").strip()[:24],
+            "lesson": cleaned,
+        }
+        updated: list[dict[str, str]] = []
+        for item in current:
+            existing_txt = item.get("lesson", "")
+            old_words = set(existing_txt.lower().split())
+            overlap = (len(new_words & old_words) / max(1, min(len(new_words), len(old_words))))
+            if existing_txt.lower()[:40] == cleaned.lower()[:40] or overlap >= 0.72:
+                continue
+            updated.append(item)
+        updated.append(new_entry)
+        self.set_evolved_knowledge(updated[-40:], sync_mongo=True)
+        return new_entry
+
+    def remove_evolved_lesson(self, target: str) -> bool:
+        t = (target or "").strip()
+        if not t:
+            return False
+        current = self.get_evolved_knowledge(include_admin_only=True)
+        kept: list[dict[str, str]] = []
+        removed = False
+        for idx, item in enumerate(current, start=1):
+            if t == str(idx) or t == item.get("id") or t.lower() in item.get("lesson", "").lower():
+                removed = True
+                continue
+            kept.append(item)
+        if removed:
+            self.set_evolved_knowledge(kept, sync_mongo=True)
+        return removed
+
+    def set_support_model_pref(self, model_name: str) -> None:
+        cleaned = (model_name or "").strip() or "auto"
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('support_gemini_model', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (cleaned,),
+            )
+
+    def get_support_model_pref(self) -> str:
+        row = self._conn.execute(
+            "SELECT value FROM kv_store WHERE key = 'support_gemini_model'"
+        ).fetchone()
+        return (row["value"] or "").strip() if row and row["value"] else ""
+
+    def set_catalog_snapshot(self, summary: str) -> None:
+        cleaned = (summary or "").strip()[:3000]
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('catalog_snapshot', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (cleaned,),
+            )
+
+    def get_catalog_snapshot(self) -> str:
+        row = self._conn.execute(
+            "SELECT value FROM kv_store WHERE key = 'catalog_snapshot'"
+        ).fetchone()
+        return (row["value"] or "").strip() if row and row["value"] else ""
+
     def set_global_ai_enabled(self, enabled: bool) -> None:
         with self._conn:
             self._conn.execute(
@@ -414,6 +590,18 @@ class SupportStorage:
         token = f"{int(user_id)}:{int(tg_msg_id)}"
         raw = self._get_kv_json("ai_sent_msg_ids", [])
         return isinstance(raw, list) and token in raw
+
+    def get_last_ai_reply(self, user_id: int) -> str:
+        """Return the most recent assistant message sent by the AI in this chat."""
+        rows = self._conn.execute(
+            "SELECT tg_msg_id, content FROM messages WHERE user_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 12",
+            (int(user_id),),
+        ).fetchall()
+        for row in rows:
+            mid = row["tg_msg_id"]
+            if mid is not None and self.is_ai_sent_id(int(user_id), int(mid)):
+                return str(row["content"] or "")
+        return ""
 
     def is_human_owner_msg(self, user_id: int, tg_msg_id: Optional[int]) -> bool:
         if not tg_msg_id:
