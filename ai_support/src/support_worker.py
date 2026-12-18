@@ -547,6 +547,7 @@ class SupportWorker:
         history = session_history
 
         learned_style = self._storage.get_learned_style()
+        admin_rules = self._storage.get_admin_ai_rules()
         complaint_time_iso = ""
         for msg in reversed(history):
             if msg.role == "user":
@@ -559,6 +560,7 @@ class SupportWorker:
                 customer.full_name,
                 history,
                 learned_style=learned_style,
+                admin_rules=admin_rules,
                 customer_user_id=user_id,
                 complaint_time_iso=complaint_time_iso,
                 image_b64=image_b64,

@@ -95,12 +95,12 @@ class SupportStorage:
                         )
             cfg = self._mongo_db["ai_support_config"].find_one(
                 {"_id": "main"},
-                {"learned_style": 1, "learned_examples": 1, "ai_sent_msg_ids": 1, "human_sent_msg_ids": 1, "ai_tracked_min": 1},
+                {"learned_style": 1, "learned_examples": 1, "admin_ai_rules": 1, "ai_sent_msg_ids": 1, "human_sent_msg_ids": 1, "ai_tracked_min": 1},
             )
             if cfg:
                 if cfg.get("learned_style") and not self.get_learned_style():
                     self.set_learned_style(str(cfg["learned_style"]))
-                for kv_key in ("ai_sent_msg_ids", "human_sent_msg_ids", "ai_tracked_min", "learned_examples"):
+                for kv_key in ("ai_sent_msg_ids", "human_sent_msg_ids", "ai_tracked_min", "learned_examples", "admin_ai_rules"):
                     val = cfg.get(kv_key)
                     if val and not self._conn.execute("SELECT 1 FROM kv_store WHERE key = ?", (kv_key,)).fetchone():
                         with self._conn:
@@ -280,6 +280,31 @@ class SupportStorage:
             "SELECT value FROM kv_store WHERE key = 'learned_style'"
         ).fetchone()
         return row["value"] if row else ""
+
+    def set_admin_ai_rules(self, rules: list[str]) -> None:
+        cleaned = [str(r).strip() for r in (rules or []) if str(r).strip()]
+        payload = json.dumps(cleaned, ensure_ascii=False)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('admin_ai_rules', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (payload,),
+            )
+
+    def get_admin_ai_rules(self) -> list[str]:
+        raw = self._get_kv_json("admin_ai_rules", [])
+        rules = [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+        if not rules and self._mongo_db is not None:
+            try:
+                cfg = self._mongo_db["ai_support_config"].find_one({"_id": "main"}, {"admin_ai_rules": 1}) or {}
+                rules = [str(x).strip() for x in (cfg.get("admin_ai_rules") or []) if str(x).strip()]
+                if rules:
+                    self.set_admin_ai_rules(rules)
+            except Exception:
+                pass
+        return rules
 
     def set_global_ai_enabled(self, enabled: bool) -> None:
         with self._conn:

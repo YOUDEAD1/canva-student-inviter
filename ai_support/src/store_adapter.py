@@ -333,8 +333,17 @@ class StoreAdapter:
         else:
             protected = first_line.replace("https://", "https_SLASH_").replace("http://", "http_SLASH_")
             parts = [p.replace("https_SLASH_", "https://").replace("http_SLASH_", "http://").strip() for p in protected.split(":", 2) if p.strip()]
+        if len(parts) >= 5 and "@" in parts[0] and "@" in parts[-1]:
+            return "5 أجزاء: الأول إيميل، الثاني باسورد، الثالث Refresh Token، الرابع Client ID، والخامس/الأخير إيميل الاسترداد (يُنسخ في http://read.tmailmmo.qzz.io/recovery لاستلام كود التحقق)"
+        if len(parts) == 4 and "@" in parts[0]:
+            return "4 أجزاء: الأول إيميل، الثاني باسورد، الثالث Refresh Token، الرابع Client ID"
         if len(parts) >= 3 and "@" in parts[0]:
-            return "3 أجزاء: الأول إيميل، الثاني باسورد، الثالث موقع/رابط الـ OTP"
+            third = parts[2].replace(" ", "")
+            if parts[2].lower().startswith(("http://", "https://")):
+                return "3 أجزاء: الأول إيميل، الثاني باسورد، الثالث موقع/رابط الـ OTP"
+            if re.fullmatch(r"[A-Za-z2-7=]{12,}", third):
+                return "3 أجزاء: الأول إيميل، الثاني باسورد، الثالث مفتاح 2FA السري (يُستخدم في https://2fa.live أو عبر أداة compute_totp_2fa)"
+            return "3 أجزاء: الأول إيميل، الثاني باسورد، الثالث موقع/رابط الـ OTP أو مفتاح التحقق"
         if len(parts) == 2 and "@" in parts[0]:
             return "جزءان: الأول إيميل، الثاني باسورد"
         return ""

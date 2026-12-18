@@ -127,6 +127,11 @@ class MongoWorkerRunner:
         if "ai_enabled" in cfg:
             self._storage.set_global_ai_enabled(bool(cfg["ai_enabled"]))
 
+        # 2b. Sync Owner/Admin rules saved via Admin AI into Support AI live
+        if "admin_ai_rules" in cfg:
+            rules_list = [str(r).strip() for r in (cfg.get("admin_ai_rules") or []) if str(r).strip()]
+            self._storage.set_admin_ai_rules(rules_list)
+
         # 3. Sync support session
         desired_session = str(
             cfg.get("support_session")
