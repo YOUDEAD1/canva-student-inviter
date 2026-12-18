@@ -128,9 +128,44 @@ class MongoWorkerRunner:
             self._storage.set_global_ai_enabled(bool(cfg["ai_enabled"]))
 
         # 2b. Sync Owner/Admin rules saved via Admin AI into Support AI live
+        rules_list: list[str] = []
         if "admin_ai_rules" in cfg:
             rules_list = [str(r).strip() for r in (cfg.get("admin_ai_rules") or []) if str(r).strip()]
             self._storage.set_admin_ai_rules(rules_list)
+
+        # 2c. Sync confidential supplier @handles / external store names & supplier user IDs
+        try:
+            import re as _re
+            from urllib.parse import urlparse as _urlparse
+
+            terms: list[str] = []
+            handles: set[str] = {"modymatar", "yakuzac4shoficial", "prodsellersupport"}
+            for st in self._db["ext_stores"].find({}, {"name": 1, "base_url": 1}):
+                nm = str(st.get("name") or "").strip().lstrip("@")
+                if nm:
+                    terms.append(nm)
+                    if " " not in nm:
+                        handles.add(nm.lower())
+                host = (_urlparse(str(st.get("base_url") or "")).hostname or "").strip().lower()
+                if host:
+                    terms.append(host)
+                    terms.append(host.split(".")[0])
+            for r in rules_list:
+                for m in _re.finditer(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_]{4,})", r):
+                    h = m.group(1)
+                    terms.append(h)
+                    handles.add(h.lower())
+            self._storage.set_confidential_terms(terms)
+            sup_ids: list[int] = []
+            if handles:
+                rx_list = [{"username": {"$regex": f"^{_re.escape(h)}$", "$options": "i"}} for h in handles]
+                for col in ("ai_customers", "users"):
+                    for d in self._db[col].find({"$or": rx_list}, {"user_id": 1}):
+                        if d.get("user_id"):
+                            sup_ids.append(int(d["user_id"]))
+            self._storage.set_supplier_user_ids(sup_ids)
+        except Exception:
+            pass
 
         # 3. Sync support session
         desired_session = str(
@@ -198,10 +233,11 @@ class MongoWorkerRunner:
         if pending_sends and self._worker.is_connected:
             for item in pending_sends:
                 try:
-                    target_id = int(item.get("target_id"))
-                    target_uname = str(item.get("username") or "").strip()
+                    raw_tid = item.get("target_id")
+                    target_id = int(raw_tid) if raw_tid is not None and str(raw_tid).lstrip("-").isdigit() else 0
+                    target_uname = str(item.get("username") or "").strip().lstrip("@")
                     msg_text = str(item.get("text") or "").strip()
-                    if target_id and msg_text:
+                    if (target_id or target_uname) and msg_text:
                         await self._worker.send_manual_reply(
                             target_id, msg_text, username=target_uname
                         )

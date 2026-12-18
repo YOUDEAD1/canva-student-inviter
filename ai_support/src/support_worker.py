@@ -16,7 +16,7 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 from telethon.tl.types import User
 
-from .ai_client import AIClient, AIClientError, redact_sensitive_text
+from .ai_client import AIClient, AIClientError, redact_customer_reply, redact_sensitive_text
 from .config import AppConfig
 from .storage import CustomerState, SupportStorage
 
@@ -346,21 +346,30 @@ class SupportWorker:
     async def send_manual_reply(self, user_id: int, text: str, username: str = "") -> None:
         if not self.is_connected or self._client is None:
             raise RuntimeError("Support account is not connected")
-        target: int | str = user_id
-        try:
-            await self._client.get_input_entity(user_id)
-        except Exception:
-            uname = username.strip().lstrip("@")
-            if not uname:
-                cust = self._storage.get_customer(user_id)
-                if cust and cust.username:
-                    uname = cust.username.strip().lstrip("@")
-            if uname:
-                target = uname
-            else:
-                await self._client.get_dialogs(limit=200)
+        uname = username.strip().lstrip("@")
+        target: int | str = uname if (not user_id or user_id <= 0) and uname else user_id
+        if isinstance(target, int) and target > 0:
+            try:
+                await self._client.get_input_entity(target)
+            except Exception:
+                if not uname:
+                    cust = self._storage.get_customer(user_id)
+                    if cust and cust.username:
+                        uname = cust.username.strip().lstrip("@")
+                if uname:
+                    target = uname
+                else:
+                    await self._client.get_dialogs(limit=200)
         sent = await self._client.send_message(target, text)
-        self._storage.add_message(user_id, "assistant", text, tg_msg_id=sent.id)
+        real_uid = int(getattr(sent, "chat_id", None) or user_id or 0)
+        if real_uid <= 0 and isinstance(target, str):
+            try:
+                ent = await self._client.get_entity(target)
+                real_uid = int(getattr(ent, "id", 0) or 0)
+            except Exception:
+                pass
+        if real_uid > 0:
+            self._storage.add_message(real_uid, "assistant", text, tg_msg_id=sent.id)
 
     async def _handle_outgoing_message(self, event: events.NewMessage.Event) -> None:
         """Record manual replies typed by the human owner and pause AI for 3 minutes."""
@@ -548,6 +557,9 @@ class SupportWorker:
 
         learned_style = self._storage.get_learned_style()
         admin_rules = self._storage.get_admin_ai_rules()
+        confidential_terms = self._storage.get_confidential_terms()
+        supplier_ids = set(self._storage.get_supplier_user_ids())
+        is_supplier = user_id in supplier_ids
         complaint_time_iso = ""
         for msg in reversed(history):
             if msg.role == "user":
@@ -565,6 +577,9 @@ class SupportWorker:
                 complaint_time_iso=complaint_time_iso,
                 image_b64=image_b64,
                 image_mime=image_mime,
+                is_supplier=is_supplier,
+                confidential_terms=confidential_terms,
+                customer_username=customer.username or "",
             )
         except AIClientError as exc:
             logger.error("AI generation failed for user %s: %s", user_id, exc)
@@ -584,7 +599,7 @@ class SupportWorker:
                 async with self._client.action(user_id, "typing"):
                     await asyncio.sleep(self._config.typing_delay_seconds)
 
-            safe_text = redact_sensitive_text(
+            safe_text = redact_customer_reply(
                 ai_reply.text,
                 extra_secrets=(
                     self._config.tg_bot_token,
@@ -592,6 +607,9 @@ class SupportWorker:
                     self._config.session_encryption_key,
                     self._storage.get_support_session(),
                 ),
+                confidential_terms=confidential_terms,
+                is_supplier=is_supplier,
+                allowed_username=customer.username or "",
             )
             self._ai_sending_chats[user_id] = self._ai_sending_chats.get(user_id, 0) + 1
             try:

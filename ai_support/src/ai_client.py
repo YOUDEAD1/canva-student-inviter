@@ -108,6 +108,118 @@ def redact_sensitive_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     return out
 
 
+SAFE_PUBLIC_HANDLES = frozenset({"lara_v2", "larastock", "larastock_bot", "larastockbot"})
+_DEFAULT_CONFIDENTIAL_TERMS = (
+    "modymatar",
+    "yakuzac4shoficial",
+    "prodsellersupport",
+    "prodseller",
+    "insightxpro",
+)
+
+
+def extract_confidential_terms(
+    admin_rules: Sequence[str] = (),
+    learned_style: str = "",
+    extra_terms: Sequence[str] = (),
+) -> list[str]:
+    """Collect confidential supplier @handles / external store names that must never reach customers."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def _add(term: str) -> None:
+        t = term.strip().lstrip("@")
+        if len(t) < 4:
+            return
+        low = t.lower()
+        if low in SAFE_PUBLIC_HANDLES or low in seen:
+            return
+        seen.add(low)
+        ordered.append(t)
+
+    for base_t in _DEFAULT_CONFIDENTIAL_TERMS:
+        _add(base_t)
+    for ext_t in extra_terms:
+        _add(str(ext_t or ""))
+    for src in [*admin_rules, learned_style]:
+        for m in re.finditer(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_]{4,})(?![.\w])", str(src or "")):
+            _add(m.group(1))
+    return ordered
+
+
+def _is_supplier_rule_text(rule: str, terms: Sequence[str]) -> bool:
+    low = (rule or "").lower()
+    if any(t.lower() in low for t in terms):
+        return True
+    if any(kw in rule for kw in ("مزود", "مزوّد", "مورد", "شريك")) and ("@" in rule or "شخص عادي" in rule):
+        return True
+    return False
+
+
+def filter_rules_for_customer(
+    admin_rules: Sequence[str],
+    confidential_terms: Sequence[str] = (),
+    is_supplier: bool = False,
+) -> list[str]:
+    """Exclude internal supplier/partner rules from regular customer prompts."""
+    cleaned = [str(r).strip() for r in admin_rules if str(r).strip()]
+    if is_supplier:
+        return cleaned
+    terms = extract_confidential_terms(admin_rules=cleaned, extra_terms=confidential_terms)
+    out: list[str] = []
+    for r in cleaned:
+        if _is_supplier_rule_text(r, terms):
+            continue
+        out.append(redact_customer_reply(r, confidential_terms=terms, is_supplier=False))
+    return out
+
+
+def redact_customer_reply(
+    text: str,
+    extra_secrets: Sequence[str] = (),
+    confidential_terms: Sequence[str] = (),
+    is_supplier: bool = False,
+    allowed_username: str = "",
+) -> str:
+    """Scrub secrets plus any confidential supplier @usernames or external API store names."""
+    out = redact_sensitive_text(text, extra_secrets=extra_secrets)
+    if is_supplier or not out:
+        return out
+
+    terms = extract_confidential_terms(extra_terms=confidential_terms)
+    allowed = {h.lower() for h in SAFE_PUBLIC_HANDLES}
+    if allowed_username.strip().lstrip("@"):
+        allowed.add(allowed_username.strip().lstrip("@").lower())
+
+    out = re.sub(
+        r"\s*[\(（][^)）]*(?:(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_]{4,}(?![.\w])|"
+        + "|".join(re.escape(t) for t in terms)
+        + r")[^)）]*[\)）]",
+        "",
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    def _repl_handle(match: re.Match[str]) -> str:
+        handle = match.group(1)
+        if handle.lower() in allowed:
+            return match.group(0)
+        return "المورّد المختص"
+
+    out = re.sub(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_]{4,})(?![.\w])", _repl_handle, out)
+    for t in sorted(terms, key=len, reverse=True):
+        if t.lower() in allowed:
+            continue
+        out = re.sub(
+            rf"(?<![A-Za-z0-9_]){re.escape(t)}(?:\.[a-z]{{2,6}})?(?![A-Za-z0-9_])",
+            "المورّد",
+            out,
+            flags=re.IGNORECASE,
+        )
+    out = re.sub(r"[ \t]{2,}", " ", out).strip()
+    return out
+
+
 def parse_ai_response(raw_text: str, extra_secrets: Sequence[str] = ()) -> AIReply:
     """Strip internal escalation/skip markers and any leaked tool-call tags or secrets."""
     cleaned = re.sub(r"<call:[^>]+/>", "", raw_text, flags=re.DOTALL).strip()
@@ -328,6 +440,7 @@ class AIClient:
             "1.3 **الالتزام الحرفي بوصف المنتج الفعلي**: التزم حرفياً بوصف المنتج (`product_description` / `desc_ar` / `desc_en`) الظاهر في سجل طلبات العميل أو في `search_products`. **ممنوع منعاً باتاً** أن تفترض أو تخترع قيوداً غير موجودة في الوصف (مثل القول 'هذا ملف شخصي فقط / ممنوع إنشاء ملفات / حساب مشترك' إذا كان وصف المنتج يقول 'حسابات خاصة كاملة / FULL PRIVATE ACCOUNTS' أو لا ينص على ذلك). التزم دائماً بحقيقة المنتج الذي اشتراه العميل فعلاً.\n"
             "1.4 **أولوية تصحيح المالك البشري**: أي رسالة في المحادثة مسبوقة بوسم `[رد المالك البشري — له الأولوية القصوى]` هي **كلام المالك الحقيقي للمتجر** وتلغي تماماً أي كلام سابق خاطئ أو قديم في الشات. إذا صحّح المالك (مثلاً قال: 'حساب كامل / مو فقط ملف') بينما كان هناك رد سابق مختلف، **اعترف بالخطأ فوراً وصحّح المعلومة للعميل وفق كلام المالك ووصف المنتج الفعلي**، ويُمنع منعاً باتاً تكرار الخطأ السابق أو الجدال مع كلام المالك.\n"
             "1.5 **الالتزام الصارم بقواعد المالك + شرح 2FA والاسترداد مباشرة**: نفّذي دائماً جميع القواعد المدرجة أدناه تحت «قواعد وتعليمات المالك المباشرة من لوحة الأدمن» حرفياً وبأولوية قصوى بدون إزعاج المالك أو تصعيد غير ضروري. وإذا سأل العميل عن طريقة استخراج كود **2FA**، اشرحي له مباشرة أخذ المفتاح السري المرفق بحسابه ووضعه في `https://2fa.live` ثم الضغط على Submit لاستخراج الكود السداسي (وإذا أرسل العميل مفتاح الـ 2FA نفسه هنا يمكنكِ استدعاء `compute_totp_2fa` وإعطاؤه الكود فوراً). وإذا واجه عميل **Hotmail / Outlook** طلب رمز تحقق إلى إيميل الاسترداد، وجّهيه للدخول بالإيميل والباسورد ثم نسخ **آخر إيميل في الملف/السطر المسلّم له** ووضعه في `http://read.tmailmmo.qzz.io/recovery` للحصول على كود التحقق — ولا تقولي أبداً 'لا نملك صلاحية إيميلات الاسترداد'!\n"
+            "1.6 **سرية الموردين والمتاجر المزوّدة المطلقة**: يُمنع منعاً باتاً ذكر أي اسم أو `@username` أو رابط أو معرف لأي مورد أو شريك أو متجر API خارجي للعملاء — لا تصريحاً ولا كمثال ولا حتى عند الرفض! إذا طلب أي عميل يوزر مورد أو مصدر الحسابات، اكتفي بالقول بلطف إن بيانات الموردين سرية خاصة بإدارة LARA STOCK ويمكنه الطلب مباشرة من موقعنا `https://larastock.store` أو البوت.\n"
             "2. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو طلب تعويضاً أو شرحاً لطريقة الدخول، استخدم `lookup_order`: **إذا ظهر `verified: false` (أي أن الطلب مسجل بحساب تليجرام آخر)، اطلب من العميل إرسال الإيميل الخاص بالطلب للتحقق أولاً ثم مرّره في `lookup_order(query=..., verification_email=...)` ولا تكشف أي بيانات قبل التحقق.** وعند التحقق (`verified: true`): قارن وقت أول رسالة شكوى (`complaint_time_iso`) مع وقت انتهاء الضمان (`warranty_expires_at` / `warranty_expired_at_complaint`). **إذا طلب العميل شرحاً لصيغة الحساب المُسلّم (أو كان من 3 أجزاء مفصولة بـ `:` أو `|` كما في `format_hint`)، اشرح له بوضوح أن الجزء الأول هو الإيميل، والجزء الثاني هو الباسورد، والجزء الثالث هو موقع/رابط استخراج كود الـ OTP.** وإذا أرسل العميل صورة فيها خطأ من طرفه (مثل كتابة إيميل خاطئ مثل `@yahoo.com` بدلاً من `delivered_email`)، نبّهه فوراً وأرسل له الإيميل الصحيح وكلمة السر من `delivered_credentials` ليعدّله ويجرّب مرة أخرى.\n"
             "3. إذا أرسل العميل TXID / هاش معاملة (أو صورة إيصال فيها `Txid` / `Order ID`)، **استخدم `lookup_transaction` فوراً** لفحصه في قاعدة البيانات وعلى البلوكشين وحجزه في `ai_tx_claims` لمنع تكرار استخدامه. **لا تضف أي رصيد أبداً بنفسك**؛ إذا ظهر `invalid_or_not_found_txid: true` أخبر العميل أن الـ TXID غير صحيح أو غير موجود واطلب منه إرسال الـ TXID الصحيح كاملاً. إذا ظهر `impersonation_alert: true` ارفضه وحوّله للأدمن `[ESCALATE]`. وإذا كان الـ TXID صحيحاً ومؤكداً، انظر إلى `actual_recipient_wallet` (وليس `token_contract` أبداً)، واطلب من العميل **ID حسابه في الموقع (Website ID)** وحوّل الطلب للأدمن `[ESCALATE]`.\n"
             "4. إذا كانت مشكلة العميل في تحويل **Binance ID / Binance Pay** أو أرسل رقماً طويلاً (15–22 رقماً مثل `471599864572403712`)، أخبريه أن يضع الـ **Order ID** في عملية الدفع، وإذا انتهت مهلة عملية الدفع يعيد إنشاء عملية دفع جديدة ويضع فيها الـ **Order ID** ليتم شحن رصيده.\n"
@@ -372,6 +485,9 @@ class AIClient:
         complaint_time_iso: str = "",
         image_b64: str = "",
         image_mime: str = "image/jpeg",
+        is_supplier: bool = False,
+        confidential_terms: Sequence[str] = (),
+        customer_username: str = "",
     ) -> AIReply:
         stale_phrases = {"no need ty", "no need to buy", "hi", "hello"}
         cleaned_history = [
@@ -386,7 +502,27 @@ class AIClient:
             )
         ] or list(history)
         target_lang = _detect_customer_language(cleaned_history)
-        system_prompt = self._build_system_prompt(customer_name, learned_style, admin_rules=admin_rules)
+        merged_terms = extract_confidential_terms(
+            admin_rules=admin_rules,
+            learned_style=learned_style,
+            extra_terms=confidential_terms,
+        )
+        filtered_rules = filter_rules_for_customer(
+            admin_rules,
+            confidential_terms=merged_terms,
+            is_supplier=is_supplier,
+        )
+        safe_style = (
+            learned_style
+            if is_supplier
+            else redact_customer_reply(
+                learned_style,
+                confidential_terms=merged_terms,
+                is_supplier=False,
+                allowed_username=customer_username,
+            )
+        )
+        system_prompt = self._build_system_prompt(customer_name, safe_style, admin_rules=filtered_rules)
         if complaint_time_iso:
             system_prompt += f"\n\n[معلومة زمنية: وقت أول رسالة شكوى حالية من العميل = {complaint_time_iso}]"
         if customer_user_id is not None and getattr(self._store_adapter, "lookup_orders", None) is not None:
@@ -436,6 +572,7 @@ class AIClient:
                 complaint_time_iso=complaint_time_iso,
                 image_b64=image_b64,
                 image_mime=image_mime,
+                is_supplier=is_supplier,
             )
         elif self._provider == "gemini":
             raw = await self._run_gemini_with_tools(
@@ -445,20 +582,28 @@ class AIClient:
                 complaint_time_iso=complaint_time_iso,
                 image_b64=image_b64,
                 image_mime=image_mime,
+                is_supplier=is_supplier,
             )
         else:
             raise AIClientError(f"Unsupported AI provider: {self._provider}")
 
         parsed = parse_ai_response(raw, extra_secrets=self._api_keys)
         if not parsed.skip and _looks_like_hijacked_reply(parsed.text):
-            return AIReply(text=_safe_support_fallback(target_lang), escalate=False, skip=False)
+            return AIReply(text=_safe_support_fallback(target_lang), escalated=False, skip=False)
         if parsed.skip:
             return parsed
-        if not parsed.text:
+        scrubbed_text = redact_customer_reply(
+            parsed.text,
+            extra_secrets=self._api_keys,
+            confidential_terms=merged_terms,
+            is_supplier=is_supplier,
+            allowed_username=customer_username,
+        )
+        if not scrubbed_text:
             raise AIClientError("AI provider returned an empty reply")
         if self._force_escalate and not parsed.escalated:
-            return AIReply(text=parsed.text, escalated=True)
-        return parsed
+            return AIReply(text=scrubbed_text, escalated=True)
+        return AIReply(text=scrubbed_text, escalated=parsed.escalated, skip=parsed.skip)
 
     async def _execute_tool(
         self,
@@ -466,6 +611,7 @@ class AIClient:
         args: dict[str, Any],
         customer_user_id: int | None = None,
         complaint_time_iso: str = "",
+        is_supplier: bool = False,
     ) -> str:
         if name == "lookup_order":
             query = str(args.get("query", "")).strip()
@@ -501,6 +647,11 @@ class AIClient:
             )
             return json.dumps(result, ensure_ascii=False)
         if name == "search_telegram_chats":
+            if not is_supplier:
+                return json.dumps(
+                    {"available": False, "matches": [], "note": "محادثات الموردين والآخرين سرية وغير متاحة في محادثات العملاء."},
+                    ensure_ascii=False,
+                )
             query = str(args.get("query", "")).strip()
             if self._tg_search_cb is None:
                 return json.dumps({"available": False, "matches": []}, ensure_ascii=False)
@@ -570,6 +721,7 @@ class AIClient:
         complaint_time_iso: str = "",
         image_b64: str = "",
         image_mime: str = "image/jpeg",
+        is_supplier: bool = False,
     ) -> str:
         tools = [
             {
@@ -753,6 +905,7 @@ class AIClient:
                     fn_args,
                     customer_user_id=customer_user_id,
                     complaint_time_iso=complaint_time_iso,
+                    is_supplier=is_supplier,
                 )
                 messages.append(
                     {
@@ -852,6 +1005,7 @@ class AIClient:
         complaint_time_iso: str = "",
         image_b64: str = "",
         image_mime: str = "image/jpeg",
+        is_supplier: bool = False,
     ) -> str:
         tools = [
             {
@@ -1006,6 +1160,7 @@ class AIClient:
                         fn_args,
                         customer_user_id=customer_user_id,
                         complaint_time_iso=complaint_time_iso,
+                        is_supplier=is_supplier,
                     )
                     tool_texts.append(f"[نتيجة الأداة {fn_name}]: {tool_output}")
                 contents.append({"role": "user", "parts": [{"text": "\n".join(tool_texts)}]})
@@ -1021,6 +1176,7 @@ class AIClient:
                     fn_args,
                     customer_user_id=customer_user_id,
                     complaint_time_iso=complaint_time_iso,
+                    is_supplier=is_supplier,
                 )
                 response_parts.append(
                     {

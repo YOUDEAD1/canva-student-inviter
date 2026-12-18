@@ -306,6 +306,36 @@ class SupportStorage:
                 pass
         return rules
 
+    def set_confidential_terms(self, terms: list[str]) -> None:
+        cleaned = [str(t).strip() for t in (terms or []) if str(t).strip()]
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('confidential_terms', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (json.dumps(cleaned, ensure_ascii=False),),
+            )
+
+    def get_confidential_terms(self) -> list[str]:
+        raw = self._get_kv_json("confidential_terms", [])
+        return [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+
+    def set_supplier_user_ids(self, ids: list[int]) -> None:
+        cleaned = sorted({int(x) for x in (ids or []) if x})
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES ('supplier_user_ids', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (json.dumps(cleaned),),
+            )
+
+    def get_supplier_user_ids(self) -> list[int]:
+        raw = self._get_kv_json("supplier_user_ids", [])
+        return [int(x) for x in raw if str(x).lstrip("-").isdigit()] if isinstance(raw, list) else []
+
     def set_global_ai_enabled(self, enabled: bool) -> None:
         with self._conn:
             self._conn.execute(
