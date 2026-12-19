@@ -328,9 +328,16 @@ class MongoWorkerRunner:
                     target_id = int(raw_tid) if raw_tid is not None and str(raw_tid).lstrip("-").isdigit() else 0
                     target_uname = str(item.get("username") or "").strip().lstrip("@")
                     msg_text = str(item.get("text") or "").strip()
+                    raw_puid = item.get("proof_from_user_id")
+                    proof_uid = int(raw_puid) if raw_puid is not None and str(raw_puid).lstrip("-").isdigit() else 0
+                    p_mids = [int(x) for x in (item.get("proof_msg_ids") or []) if str(x).isdigit()]
                     if (target_id or target_uname) and msg_text:
                         await self._worker.send_manual_reply(
-                            target_id, msg_text, username=target_uname
+                            target_id,
+                            msg_text,
+                            username=target_uname,
+                            proof_from_user_id=proof_uid,
+                            proof_msg_ids=p_mids,
                         )
                 except Exception as exc:
                     logger.warning("Failed pending_send %s: %s", item, exc)

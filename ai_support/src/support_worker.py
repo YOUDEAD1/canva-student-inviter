@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import html
+import io
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from telethon import TelegramClient, events
 from telethon.errors import (
@@ -60,6 +61,7 @@ class SupportWorker:
         self._account_label: str = ""
         self._pending_tasks: dict[int, asyncio.Task[None]] = {}
         self._pending_images: dict[int, tuple[str, str]] = {}
+        self._recent_customer_media: dict[int, list[dict[str, Any]]] = {}
         self._human_cooldown_until: dict[int, float] = {}
         self._ai_sending_chats: dict[int, int] = {}
         self._user_locks: dict[int, asyncio.Lock] = {}
@@ -77,6 +79,161 @@ class SupportWorker:
         if self._bot_credit_notify_cb is not None:
             await self._bot_credit_notify_cb(**kwargs)
 
+    @staticmethod
+    def _classify_visual_proof(msg: Any) -> tuple[bool, str, str]:
+        """Identify photos, image files, and short proof videos suitable for forwarding to suppliers."""
+        if msg is None:
+            return False, "", ""
+        if getattr(msg, "photo", None) is not None:
+            return True, "jpg", "image/jpeg"
+        doc = getattr(msg, "document", None)
+        if doc is None:
+            return False, "", ""
+        mime = str(getattr(doc, "mime_type", "") or "").lower()
+        fname = ""
+        for attr in getattr(doc, "attributes", []) or []:
+            if getattr(attr, "file_name", None):
+                fname = str(attr.file_name).lower()
+                break
+        ext = ""
+        if "." in fname:
+            ext = fname.rsplit(".", 1)[-1].lower()
+        if mime.startswith("image/") or ext in {"jpg", "jpeg", "png", "webp"}:
+            out_ext = ext if ext in {"jpg", "jpeg", "png", "webp"} else (mime.split("/", 1)[-1] if "/" in mime else "jpg")
+            if out_ext == "jpeg":
+                out_ext = "jpg"
+            return True, out_ext, mime or "image/jpeg"
+        if mime.startswith("video/") or getattr(msg, "video", None) is not None or ext in {"mp4", "mov", "m4v"}:
+            out_ext = ext if ext in {"mp4", "mov", "m4v"} else "mp4"
+            return True, out_ext, mime or "video/mp4"
+        return False, "", ""
+
+    def _record_customer_media_cache(
+        self,
+        user_id: int,
+        msg_id: Optional[int],
+        raw_bytes: bytes,
+        ext: str,
+        mime: str,
+        ts: Optional[datetime] = None,
+    ) -> None:
+        if not raw_bytes or len(raw_bytes) > 20 * 1024 * 1024:
+            return
+        now = datetime.now(timezone.utc)
+        dt = ts if ts is not None else now
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        cutoff = now - timedelta(hours=48)
+        bucket = [
+            item for item in self._recent_customer_media.get(int(user_id), [])
+            if isinstance(item.get("ts"), datetime) and item["ts"] >= cutoff
+        ]
+        if msg_id is not None:
+            bucket = [item for item in bucket if item.get("msg_id") != int(msg_id)]
+        bucket.append(
+            {
+                "msg_id": int(msg_id) if msg_id is not None else None,
+                "raw": bytes(raw_bytes),
+                "ext": ext or "jpg",
+                "mime": mime or "image/jpeg",
+                "ts": dt,
+            }
+        )
+        self._recent_customer_media[int(user_id)] = bucket[-8:]
+
+    async def _collect_customer_proof_files(
+        self,
+        customer_user_id: int,
+        proof_msg_ids: Sequence[int] = (),
+        max_files: int = 6,
+        since_hours: float = 48.0,
+    ) -> tuple[list[io.BytesIO], list[int]]:
+        """Gather recent proof images/videos sent by the customer cleanly without exposing customer forward tags."""
+        if not customer_user_id or int(customer_user_id) <= 0:
+            return [], []
+        uid = int(customer_user_id)
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(hours=since_hours)
+        explicit_ids = {int(x) for x in proof_msg_ids if str(x).isdigit()}
+
+        cached = {
+            int(item["msg_id"]): item
+            for item in self._recent_customer_media.get(uid, [])
+            if item.get("msg_id") and isinstance(item.get("raw"), (bytes, bytearray))
+        }
+        collected: list[tuple[Optional[int], bytes, str, datetime]] = []
+
+        if self._client is not None and hasattr(self._client, "iter_messages"):
+            peer: Any = uid
+            try:
+                await self._client.get_input_entity(peer)
+            except Exception:
+                cust = self._storage.get_customer(uid)
+                if cust and cust.username:
+                    peer = cust.username.strip().lstrip("@")
+            try:
+                async for m in self._client.iter_messages(peer, limit=35):
+                    if m is None or getattr(m, "out", False):
+                        continue
+                    mid = getattr(m, "id", None)
+                    m_dt = getattr(m, "date", None)
+                    if isinstance(m_dt, datetime):
+                        if m_dt.tzinfo is None:
+                            m_dt = m_dt.replace(tzinfo=timezone.utc)
+                    else:
+                        m_dt = now
+                    is_explicit = mid is not None and int(mid) in explicit_ids
+                    if m_dt < cutoff and not is_explicit:
+                        if not explicit_ids:
+                            break
+                        continue
+                    is_proof, ext, mime = self._classify_visual_proof(m)
+                    if not is_proof:
+                        continue
+                    raw: Optional[bytes] = None
+                    if mid is not None and int(mid) in cached:
+                        c_item = cached[int(mid)]
+                        raw = bytes(c_item["raw"])
+                        ext = str(c_item.get("ext") or ext)
+                    elif hasattr(m, "download_media"):
+                        try:
+                            dl = await m.download_media(bytes)
+                            if isinstance(dl, (bytes, bytearray)) and 0 < len(dl) <= 20 * 1024 * 1024:
+                                raw = bytes(dl)
+                                self._record_customer_media_cache(uid, mid, raw, ext, mime, ts=m_dt)
+                        except Exception as exc:
+                            logger.warning("Failed downloading customer proof media (%s/%s): %s", uid, mid, exc)
+                    if raw:
+                        collected.append((int(mid) if mid is not None else None, raw, ext, m_dt))
+                    if len(collected) >= max_files:
+                        break
+            except Exception as exc:
+                logger.warning("Failed scanning live proof media for %s: %s", uid, exc)
+
+        if not collected:
+            for item in sorted(
+                self._recent_customer_media.get(uid, []),
+                key=lambda x: x.get("ts") or now,
+            )[-max_files:]:
+                raw_b = item.get("raw")
+                if isinstance(raw_b, (bytes, bytearray)) and raw_b:
+                    dt_i = item["ts"] if isinstance(item.get("ts"), datetime) else now
+                    mid_i = int(item["msg_id"]) if item.get("msg_id") is not None else None
+                    collected.append((mid_i, bytes(raw_b), str(item.get("ext") or "jpg"), dt_i))
+
+        # Order chronologically (oldest -> newest)
+        collected.sort(key=lambda tup: (tup[3], tup[0] or 0))
+        collected = collected[-max_files:]
+        files: list[io.BytesIO] = []
+        used_ids: list[int] = []
+        for idx, (mid, raw_b, ext, _) in enumerate(collected, start=1):
+            bio = io.BytesIO(raw_b)
+            bio.name = f"proof_{idx}.{ext}"
+            files.append(bio)
+            if mid is not None:
+                used_ids.append(mid)
+        return files, used_ids
+
     async def _send_peer_from_tool(
         self,
         target_uid: int = 0,
@@ -84,21 +241,36 @@ class SupportWorker:
         text: str = "",
         record_as_ai: bool = True,
         admin_notice: str = "",
-    ) -> bool:
+        proof_from_user_id: int = 0,
+        proof_msg_ids: Sequence[int] = (),
+    ) -> dict[str, Any]:
         if not text:
-            return False
+            return {"ok": False, "proofs_sent": 0}
         sent_ok = False
+        meta: dict[str, Any] = {"proofs_sent": 0}
         try:
-            await self.send_manual_reply(target_uid, text, username=username, mark_as_ai=record_as_ai)
+            await self.send_manual_reply(
+                target_uid,
+                text,
+                username=username,
+                mark_as_ai=record_as_ai,
+                proof_from_user_id=proof_from_user_id,
+                proof_msg_ids=proof_msg_ids,
+                meta_out=meta,
+            )
             sent_ok = True
         except Exception as exc:
             logger.warning("Failed direct peer send (%s / %s): %s", target_uid, username, exc)
+        proofs_cnt = int(meta.get("proofs_sent") or 0)
         if sent_ok and admin_notice:
+            notice = admin_notice
+            if proofs_cnt > 0:
+                notice += f"\n📸 تم إرفاق <b>{proofs_cnt}</b> صورة/ملف دليل من العميل"
             try:
-                await self._on_notify_admin(admin_notice)
+                await self._on_notify_admin(notice)
             except Exception:
                 pass
-        return sent_ok
+        return {"ok": sent_ok, "proofs_sent": proofs_cnt}
 
     async def _save_verified_learning(self, lesson: str, category: str = "ai_updates") -> dict:
         entry = self._storage.upsert_evolved_lesson(
@@ -399,6 +571,9 @@ class SupportWorker:
         text: str,
         username: str = "",
         mark_as_ai: bool = False,
+        proof_from_user_id: int = 0,
+        proof_msg_ids: Sequence[int] = (),
+        meta_out: Optional[dict[str, Any]] = None,
     ) -> int:
         if not self.is_connected or self._client is None:
             raise RuntimeError("Support account is not connected")
@@ -426,11 +601,48 @@ class SupportWorker:
             except Exception:
                 pass
 
+        proof_files: list[io.BytesIO] = []
+        if proof_from_user_id and int(proof_from_user_id) > 0:
+            try:
+                proof_files, _ = await self._collect_customer_proof_files(
+                    int(proof_from_user_id), proof_msg_ids=proof_msg_ids
+                )
+            except Exception as exc:
+                logger.warning("Could not gather proof files from %s: %s", proof_from_user_id, exc)
+                proof_files = []
+
         if mark_as_ai and resolved_uid > 0:
             self._ai_sending_chats[resolved_uid] = self._ai_sending_chats.get(resolved_uid, 0) + 1
         try:
-            sent = await self._client.send_message(target, text)
-            real_uid = int(getattr(sent, "chat_id", None) or resolved_uid or user_id or 0)
+            sent_items: list[Any] = []
+            proofs_sent = 0
+            if proof_files:
+                try:
+                    file_arg: Any = proof_files if len(proof_files) > 1 else proof_files[0]
+                    if len(text) <= 950:
+                        res_media = await self._client.send_file(target, file_arg, caption=text)
+                        sent_items = list(res_media) if isinstance(res_media, list) else [res_media]
+                    else:
+                        sent_txt = await self._client.send_message(target, text)
+                        sent_items.append(sent_txt)
+                        res_media = await self._client.send_file(
+                            target, file_arg, caption="📎 Customer proof screenshots attached."
+                        )
+                        sent_items.extend(list(res_media) if isinstance(res_media, list) else [res_media])
+                    proofs_sent = len(proof_files)
+                except Exception as exc:
+                    logger.warning("send_file proof attachment failed (%s), falling back to text: %s", target, exc)
+                    for bio in proof_files:
+                        try:
+                            bio.seek(0)
+                        except Exception:
+                            pass
+                    sent_items = [await self._client.send_message(target, text)]
+            else:
+                sent_items = [await self._client.send_message(target, text)]
+
+            first_sent = sent_items[0] if sent_items else None
+            real_uid = int(getattr(first_sent, "chat_id", None) or resolved_uid or user_id or 0)
             if real_uid <= 0 and isinstance(target, str):
                 try:
                     ent = await self._client.get_entity(target)
@@ -438,9 +650,17 @@ class SupportWorker:
                 except Exception:
                     pass
             if real_uid > 0:
-                if mark_as_ai:
-                    self._storage.record_ai_sent_id(real_uid, getattr(sent, "id", None))
-                self._storage.add_message(real_uid, "assistant", text, tg_msg_id=sent.id)
+                for sm in sent_items:
+                    mid = getattr(sm, "id", None)
+                    if mark_as_ai:
+                        self._storage.record_ai_sent_id(real_uid, mid)
+                log_txt = f"{text}\n[Attached {proofs_sent} proof image(s)]" if proofs_sent > 0 else text
+                self._storage.add_message(
+                    real_uid, "assistant", log_txt, tg_msg_id=getattr(first_sent, "id", None)
+                )
+            if meta_out is not None:
+                meta_out["proofs_sent"] = proofs_sent
+                meta_out["target_uid"] = real_uid
             return real_uid
         finally:
             if mark_as_ai and resolved_uid > 0:
@@ -551,19 +771,26 @@ class SupportWorker:
         customer = self._storage.upsert_customer(user_id, username, full_name)
 
         text = (event.message.message or "").strip()
-        if event.message.photo:
+        is_proof_media, p_ext, p_mime = self._classify_visual_proof(event.message)
+        if is_proof_media:
             try:
                 raw_bytes = await event.message.download_media(bytes)
-                if isinstance(raw_bytes, (bytes, bytearray)) and 0 < len(raw_bytes) <= 4 * 1024 * 1024:
-                    b64 = base64.b64encode(bytes(raw_bytes)).decode("ascii")
-                    self._pending_images[user_id] = (b64, "image/jpeg")
+                if isinstance(raw_bytes, (bytes, bytearray)) and 0 < len(raw_bytes) <= 20 * 1024 * 1024:
+                    raw_b = bytes(raw_bytes)
+                    self._record_customer_media_cache(
+                        user_id, getattr(event.message, "id", None), raw_b, p_ext, p_mime
+                    )
+                    if p_mime.startswith("image/") and len(raw_b) <= 4 * 1024 * 1024:
+                        b64 = base64.b64encode(raw_b).decode("ascii")
+                        self._pending_images[user_id] = (b64, p_mime)
                     self._storage.update_customer_evidence(
                         user_id,
-                        wallet_proof_seen=True,
-                        wallet_note=text[:180] or "uploaded_photo",
+                        wallet_proof_seen=p_mime.startswith("image/"),
+                        wallet_note=text[:180] or f"uploaded_{p_ext}",
+                        proof_msg_id=getattr(event.message, "id", None),
                     )
             except Exception as exc:
-                logger.warning("Failed to download incoming photo from %s: %s", user_id, exc)
+                logger.warning("Failed to download incoming proof media from %s: %s", user_id, exc)
 
         if text:
             m_tx = re.search(r"\b(?:0x)?[0-9a-fA-F]{64}\b", text)
@@ -628,26 +855,34 @@ class SupportWorker:
 
         # Fetch live recent messages directly from Telegram so AI always sees the full thread
         live_msgs = []
+        live_proof_ids: list[int] = []
         try:
+            now_utc = datetime.now(timezone.utc)
             async for m in self._client.iter_messages(user_id, limit=25):
                 if m is None:
                     continue
                 if m.document:
                     await self._maybe_index_document(m, user_id, customer.username or "", customer.full_name)
+                m_dt = m.date
+                if m_dt is not None and m_dt.tzinfo is None:
+                    m_dt = m_dt.replace(tzinfo=timezone.utc)
+                if not m.out and getattr(m, "id", None):
+                    is_p, _, _ = self._classify_visual_proof(m)
+                    if is_p and (m_dt is None or (now_utc - m_dt) <= timedelta(hours=48)):
+                        live_proof_ids.append(int(m.id))
                 m_text = (m.message or "").strip()
                 if not m_text and m.media:
                     m_text = "[Customer sent an image/attachment]" if not m.out else "[Sent attachment]"
                 if not m_text:
                     continue
-                m_dt = m.date
-                if m_dt is not None and m_dt.tzinfo is None:
-                    m_dt = m_dt.replace(tzinfo=timezone.utc)
                 m_ts = m_dt.isoformat() if m_dt else ""
                 m_role = "assistant" if m.out else "user"
                 self._storage.add_message(user_id, m_role, m_text, tg_msg_id=m.id, created_at=m_ts)
                 if m_role == "assistant" and self._storage.is_human_owner_msg(user_id, getattr(m, "id", None)):
                     m_text = f"[رد المالك البشري — له الأولوية القصوى]: {m_text}"
                 live_msgs.append((m_role, m_text, m_ts))
+            for pid in reversed(live_proof_ids):
+                self._storage.update_customer_evidence(user_id, wallet_proof_seen=True, proof_msg_id=pid)
         except Exception as exc:
             logger.warning("Live Telegram history fetch failed for %s: %s", user_id, exc)
 

@@ -1391,7 +1391,10 @@ class StoreAdapter:
     def _get_customer_context_sync(self, user_id: int) -> dict[str, Any]:
         try:
             db = self._get_mongo_db()
-            ac = db["ai_customers"].find_one({"user_id": int(user_id)}, {"wallet_proof_at": 1, "bot_user_id": 1, "known_tx_ids": 1}) or {}
+            ac = db["ai_customers"].find_one(
+                {"user_id": int(user_id)},
+                {"wallet_proof_at": 1, "bot_user_id": 1, "known_tx_ids": 1, "proof_media_msg_ids": 1, "last_proof_media_at": 1},
+            ) or {}
             linked_uid = int(ac.get("bot_user_id") or user_id)
             ledger = self._get_customer_ledger_summary_sync(db, linked_uid)
             tickets: list[dict[str, Any]] = []
@@ -1402,12 +1405,16 @@ class StoreAdapter:
                         "order_id": str(t.get("order_id") or ""),
                         "product_name": str(t.get("product_name") or ""),
                         "status": str(t.get("status") or ""),
+                        "proofs_forwarded_count": int(t.get("proofs_forwarded_count") or 0),
                         "updated_at": str(t.get("updated_at") or ""),
                     }
                 )
+            proof_ids = list(ac.get("proof_media_msg_ids") or [])
             return {
                 "bot_user_id": linked_uid,
                 "wallet_proof_uploaded_at": str(ac.get("wallet_proof_at") or ""),
+                "proof_photos_count": len(proof_ids),
+                "last_proof_media_at": str(ac.get("last_proof_media_at") or ""),
                 "known_tx_ids": list(ac.get("known_tx_ids") or [])[-5:],
                 **ledger,
                 "replacement_tickets": tickets,
@@ -1730,8 +1737,11 @@ class StoreAdapter:
                     "error": "لم يتم العثور على يوزر مزوّد مرتبط بهذا المنتج؛ حوّل الطلب للأدمن عبر [ESCALATE].",
                 }
 
-            cu = db["ai_customers"].find_one({"user_id": int(customer_user_id)}, {"username": 1}) or db["users"].find_one({"user_id": _uid_query(customer_user_id)}, {"username": 1}) or {}
+            cu = db["ai_customers"].find_one(
+                {"user_id": int(customer_user_id)}, {"username": 1, "proof_media_msg_ids": 1}
+            ) or db["users"].find_one({"user_id": _uid_query(customer_user_id)}, {"username": 1}) or {}
             cust_uname = str(cu.get("username") or "").lstrip("@")
+            proof_ids = [int(x) for x in (cu.get("proof_media_msg_ids") or []) if str(x).isdigit()][-6:]
             ticket_id = f"REP_{int(time.time())}_{matched.order_id[-6:]}"
             ticket = {
                 "_id": ticket_id,
@@ -1746,6 +1756,8 @@ class StoreAdapter:
                 "supplier_user_id": int(sup.get("supplier_user_id") or 0),
                 "supplier_username": str(sup.get("supplier_username") or "").lower(),
                 "store_source": sup.get("store_name", ""),
+                "proof_media_msg_ids": proof_ids,
+                "proofs_forwarded_count": 0,
                 "status": "awaiting_supplier",
                 "created_at": now_iso,
                 "updated_at": now_iso,
@@ -1758,7 +1770,7 @@ class StoreAdapter:
                 f"Product: {ticket['product_name']}\n"
                 f"Delivered item/key: {ticket['delivered_item']}\n"
                 f"Issue: {issue_summary[:280]}\n"
-                "Please check and provide a replacement key/account or solution as soon as possible. Thank you!"
+                "Please check the attached proof/details and provide a replacement key/account or solution as soon as possible. Thank you!"
             )
             return {
                 "ok": True,
@@ -1767,6 +1779,7 @@ class StoreAdapter:
                 "product_name": ticket["product_name"],
                 "supplier_user_id": ticket["supplier_user_id"],
                 "supplier_username": ticket["supplier_username"],
+                "proof_media_msg_ids": proof_ids,
                 "supplier_message": supplier_msg,
             }
         except Exception as exc:
@@ -1879,6 +1892,20 @@ class StoreAdapter:
             )
             return {"ok": bool(res), "ticket": res or {}}
         return await asyncio.to_thread(_run)
+
+    async def record_ticket_proofs_forwarded(self, ticket_id: str, count: int) -> None:
+        if self._mode != "mongodb" or not ticket_id:
+            return
+        def _run() -> None:
+            try:
+                db = self._get_mongo_db()
+                db["ai_replacement_tickets"].update_one(
+                    {"_id": ticket_id.strip()},
+                    {"$set": {"proofs_forwarded_count": int(max(0, count)), "updated_at": datetime.now(timezone.utc).isoformat()}},
+                )
+            except Exception:
+                pass
+        await asyncio.to_thread(_run)
 
     async def _lookup_http_api(self, query: str) -> StoreLookupResult:
         if not self._api_url:

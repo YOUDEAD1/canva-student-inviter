@@ -519,8 +519,9 @@ class SupportStorage:
         wallet_note: str = "",
         bot_user_id: Optional[int] = None,
         tx_id: str = "",
+        proof_msg_id: Optional[int] = None,
     ) -> dict[str, object]:
-        """Persist non-expiring payment proofs and linked Bot IDs for a Telegram customer."""
+        """Persist non-expiring payment proofs, visual proof msg IDs, and linked Bot IDs for a customer."""
         uid = int(user_id)
         key = f"cust_ev_{uid}"
         cur = self._get_kv_json(key, {})
@@ -538,6 +539,13 @@ class SupportStorage:
             if tx_clean not in txs:
                 txs.append(tx_clean)
             state["tx_ids"] = txs[-15:]
+        if proof_msg_id is not None and int(proof_msg_id) > 0:
+            pids = [int(x) for x in (state.get("proof_media_msg_ids") or []) if str(x).isdigit()]
+            pid_int = int(proof_msg_id)
+            if pid_int not in pids:
+                pids.append(pid_int)
+            state["proof_media_msg_ids"] = pids[-10:]
+            state["last_proof_media_at"] = now_iso
         state["updated_at"] = now_iso
         payload = json.dumps(state, ensure_ascii=False)
         with self._conn:
@@ -559,6 +567,9 @@ class SupportStorage:
                     mongo_upd["bot_user_id"] = int(bot_user_id)
                 if state.get("tx_ids"):
                     mongo_upd["known_tx_ids"] = state["tx_ids"]
+                if state.get("proof_media_msg_ids"):
+                    mongo_upd["proof_media_msg_ids"] = state["proof_media_msg_ids"]
+                    mongo_upd["last_proof_media_at"] = state.get("last_proof_media_at", now_iso)
                 self._mongo_db["ai_customers"].update_one(
                     {"user_id": uid}, {"$set": mongo_upd}, upsert=True
                 )
@@ -574,14 +585,16 @@ class SupportStorage:
             try:
                 doc = self._mongo_db["ai_customers"].find_one(
                     {"user_id": uid},
-                    {"wallet_proof_at": 1, "wallet_proof_note": 1, "bot_user_id": 1, "known_tx_ids": 1},
+                    {"wallet_proof_at": 1, "wallet_proof_note": 1, "bot_user_id": 1, "known_tx_ids": 1, "proof_media_msg_ids": 1, "last_proof_media_at": 1},
                 ) or {}
                 if doc:
-                    for k in ("wallet_proof_at", "wallet_proof_note", "bot_user_id"):
+                    for k in ("wallet_proof_at", "wallet_proof_note", "bot_user_id", "last_proof_media_at"):
                         if doc.get(k) is not None:
                             state[k] = doc[k]
                     if doc.get("known_tx_ids"):
                         state["tx_ids"] = list(doc["known_tx_ids"])
+                    if doc.get("proof_media_msg_ids"):
+                        state["proof_media_msg_ids"] = list(doc["proof_media_msg_ids"])
             except Exception:
                 pass
         return state

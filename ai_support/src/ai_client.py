@@ -525,7 +525,7 @@ class AIClient:
             f"1.7 **الوعي الزمني الحي ({cur_year}/{next_year}) + البحث المباشر والتطور الذاتي**: يُمنع منعاً باتاً الجمود في سنة تدريب قديمة أو الادعاء أن أحدث موديلات الذكاء الاصطناعي هي GPT-4o أو Claude 3.5 أو Gemini 1.5! عندما يذكر العميل موديلات أو تحديثات جديدة لعام {cur_year}/{next_year} (مثل GPT-5.x أو Codex أو Claude 4.x / Opus / Sonnet أو Gemini 3.8 / Gemini 4 أو Grok أو Manus أو تغييرات المنصات/العملات)، أو عند الشك في أي معلومة حديثة، **استخدمي أداة `search_web` فوراً** للتحقق من أحدث أخبار ومعلومات الويب اليوم ({today_str}) ثم أجيبي بحداثة وذكاء. وإذا تحققتِ من معلومة تقنية أو تحديث مهم عبر `search_web`، يمكنك حفظها بأداة `learn_verified_update` لتطوري معرفتك للمحادثات القادمة.\n"
             "2. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو طلب تعويضاً أو شرحاً لطريقة الدخول، استخدم `lookup_order`: **إذا ظهر `verified: false` (أي أن الطلب مسجل بحساب تليجرام آخر)، اطلب من العميل إرسال الإيميل الخاص بالطلب للتحقق أولاً ثم مرّره في `lookup_order(query=..., verification_email=...)` ولا تكشف أي بيانات قبل التحقق.** وعند التحقق (`verified: true`): قارن وقت أول رسالة شكوى (`complaint_time_iso`) مع وقت انتهاء الضمان (`warranty_expires_at` / `warranty_expired_at_complaint`). **إذا طلب العميل شرحاً لصيغة الحساب المُسلّم (أو كان من 3 أجزاء مفصولة بـ `:` أو `|` كما في `format_hint`)، اشرح له بوضوح أن الجزء الأول هو الإيميل، والجزء الثاني هو الباسورد، والجزء الثالث هو موقع/رابط استخراج كود الـ OTP.** وإذا أرسل العميل صورة فيها خطأ من طرفه (مثل كتابة إيميل خاطئ مثل `@yahoo.com` بدلاً من `delivered_email`)، نبّهه فوراً وأرسل له الإيميل الصحيح وكلمة السر من `delivered_credentials` ليعدّله ويجرّب مرة أخرى.\n"
             "2.1 **التعويض التلقائي المتكامل عبر المورّد (`request_supplier_replacement` / `complete_supplier_replacement`)**:\n"
-            "   - **عند العميل**: إذا كان الطلب موثّقاً (`verified: true`) والضمان لا يزال سارياً (أو استلم كمية/فئة أقل مثل 100$ بدل 500$) وطلب العميل تعويضاً/استبدالاً، استدعِ `request_supplier_replacement(order_id, issue_summary)` فوراً! تأخذ الأداة تفاصيل الطلب وتراسل المورّد تلقائياً وتفتح تذكرة متابعة دون إزعاج العميل بانتظار يدوي — وأخبري العميل بلطف أن طلبه قيد الاستبدال وسيصله البديل هنا فور وصوله.\n"
+            "   - **عند العميل**: إذا كان الطلب موثّقاً (`verified: true`) والضمان لا يزال سارياً (أو استلم كمية/فئة أقل مثل 100$ بدل 500$) وطلب العميل تعويضاً/استبدالاً: إذا كانت مشكلة حساب/رصيد/خطأ دخول ولم يرسل العميل صورة/لقطة شاشة للدليل بعد (`proof_photos_count == 0` ولم يرفق صورة في هذه الرسالة)، اطلبي منه إرسال صورة المشكلة أولاً ما لم يوضّح عدم القدرة؛ وفور وجود الصورة أو الدليل، استدعِ `request_supplier_replacement(order_id, issue_summary)` فوراً! تقوم الأداة تلقائياً بجلب وإرفاق صور دليل العميل وإرسالها مع تفاصيل الطلب مباشرة للمورّد دون كشف هوية العميل، وتفتح تذكرة متابعة — ثم أخبري العميل بلطف أن طلبه مع الأدلة رُفع للمزود وسيصله البديل هنا فور وصوله.\n"
             "   - **عند المورّد (`[تذاكر التعويض المنتظِرة رد هذا المزوّد الآن]`)**: إذا راسلك المورّد نفسه بكود/حساب بديل أو حل لإحدى التذاكر المفتوحة، استدعِ فوراً `complete_supplier_replacement(ticket_id, replacement_payload, customer_message)` لتسليم البديل تلقائياً للعميل بلغته (وبدون أي ذكر لاسم المورّد أو المتجر الخارجي) وإشعار الأدمن! وإذا رفض المورّد التعويض فاستدعِ `escalate_supplier_ticket`.\n"
             "3. **مشاكل الدفع والإيداع بالخطوات الكاملة + منع التكرار والنسيان**:\n"
             "   - أولاً راجعي `[سجل العميل المالي الدائم في البوت]`؛ إذا كان للعميل TXID مُضاف مسبقاً أو إضافة رصيد من الأدمن تطابق شكواه، أخبريه فوراً بالتفاصيل الكاملة (المبلغ المضاف + التاريخ + أنه وصل عبر الأدمن/البوت + رصيده الحالي) **ولا تضيفي مرة ثانية!**\n"
@@ -963,6 +963,7 @@ class AIClient:
                 return json.dumps({"ok": False, "error": "معرّف العميل غير متاح."}, ensure_ascii=False)
             order_id = str(args.get("order_id") or "").strip()
             issue = str(args.get("issue_summary") or "Account/key issue within warranty").strip()
+            include_proofs = bool(args.get("include_customer_proofs", True))
             res = await self._store_adapter.request_supplier_replacement(
                 order_id=order_id,
                 customer_user_id=customer_user_id,
@@ -973,13 +974,16 @@ class AIClient:
                 self._force_escalate = True
             if res.get("ok") and not res.get("already_exists") and res.get("supplier_message"):
                 sent_ok = False
+                proofs_cnt = 0
                 if self._send_peer_cb is not None:
                     try:
-                        sent_ok = await self._send_peer_cb(
+                        cb_ret = await self._send_peer_cb(
                             target_uid=int(res.get("supplier_user_id") or 0),
                             username=str(res.get("supplier_username") or ""),
                             text=str(res["supplier_message"]),
                             record_as_ai=True,
+                            proof_from_user_id=int(customer_user_id) if include_proofs else 0,
+                            proof_msg_ids=res.get("proof_media_msg_ids") or [],
                             admin_notice=(
                                 f"📨 <b>طلب تعويض تلقائي مُرسل للمزود</b>\n"
                                 f"🎫 التذكرة: <code>{res.get('ticket_id')}</code>\n"
@@ -989,9 +993,22 @@ class AIClient:
                                 f"🔗 المزوّد: @{res.get('supplier_username') or res.get('supplier_user_id')}"
                             ),
                         )
+                        if isinstance(cb_ret, dict):
+                            sent_ok = bool(cb_ret.get("ok"))
+                            proofs_cnt = int(cb_ret.get("proofs_sent") or 0)
+                        else:
+                            sent_ok = bool(cb_ret)
                     except Exception:
                         sent_ok = False
+                if proofs_cnt > 0 and res.get("ticket_id"):
+                    rec_fn = getattr(self._store_adapter, "record_ticket_proofs_forwarded", None)
+                    if callable(rec_fn):
+                        try:
+                            await rec_fn(str(res["ticket_id"]), proofs_cnt)
+                        except Exception:
+                            pass
                 res["dispatched_to_supplier"] = sent_ok
+                res["proofs_forwarded_count"] = proofs_cnt
             return json.dumps(res, ensure_ascii=False)
         if name == "complete_supplier_replacement":
             if not is_supplier:
@@ -1300,12 +1317,13 @@ class AIClient:
                 "type": "function",
                 "function": {
                     "name": "request_supplier_replacement",
-                    "description": "رفع تذكرة تعويض/استبدال تلقائية لطلب موثق ذو ضمان سارٍ وإرسال رسالة مباشرة للمزوّد على تليجرام ثم متابعة الرد للعميل.",
+                    "description": "رفع تذكرة تعويض/استبدال تلقائية لطلب موثق ذو ضمان سارٍ وإرفاق صور دليل العميل وإرسالها للمزوّد على تليجرام ثم متابعة الرد للعميل.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "order_id": {"type": "string"},
                             "issue_summary": {"type": "string"},
+                            "include_customer_proofs": {"type": "boolean"},
                         },
                         "required": ["order_id", "issue_summary"],
                     },
@@ -1663,12 +1681,13 @@ class AIClient:
                     },
                     {
                         "name": "request_supplier_replacement",
-                        "description": "رفع تذكرة تعويض/استبدال تلقائية لطلب موثق ذو ضمان سارٍ وإرسال رسالة مباشرة للمزوّد على تليجرام ثم متابعة الرد للعميل.",
+                        "description": "رفع تذكرة تعويض/استبدال تلقائية لطلب موثق ذو ضمان سارٍ وإرفاق صور دليل العميل وإرسالها للمزوّد على تليجرام ثم متابعة الرد للعميل.",
                         "parameters": {
                             "type": "OBJECT",
                             "properties": {
                                 "order_id": {"type": "STRING"},
                                 "issue_summary": {"type": "STRING"},
+                                "include_customer_proofs": {"type": "BOOLEAN"},
                             },
                             "required": ["order_id", "issue_summary"],
                         },
