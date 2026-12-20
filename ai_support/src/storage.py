@@ -463,7 +463,16 @@ class SupportStorage:
                 pass
         return notes
 
-    def register_known_supplier(self, user_id: int = 0, username: str = "", category: str = "") -> None:
+    def register_known_supplier(
+        self,
+        user_id: int = 0,
+        username: str = "",
+        category: str = "",
+        products: Optional[list[str]] = None,
+    ) -> list[str]:
+        """Register supplier metadata, product family mappings, and auto-dispatch any waiting tickets."""
+        from .store_adapter import _PRODUCT_FAMILIES, _extract_product_families, _split_pos_neg_families
+
         uname = str(username or "").strip().lstrip("@")
         if user_id:
             sids = self.get_supplier_user_ids()
@@ -475,15 +484,37 @@ class SupportStorage:
             if uname.lower() not in {t.lower() for t in terms}:
                 terms.append(uname)
                 self.set_confidential_terms(terms, sync_mongo=True)
+
+        pos_fams, neg_fams = _split_pos_neg_families(f"{' '.join(products or [])} . {category}")
+        for raw_p in (products or []):
+            tok = str(raw_p).strip().lower()
+            if tok and tok not in pos_fams:
+                pos_fams.append(tok)
+
+        dispatched_tickets: list[str] = []
         if self._mongo_db is not None and (user_id or uname):
             try:
+                now_iso = self._now_iso()
+                if not user_id and uname:
+                    rx_u = {"$regex": f"^{__import__('re').escape(uname)}$", "$options": "i"}
+                    found_u = self._mongo_db["ai_customers"].find_one({"username": rx_u}, {"user_id": 1}) or self._mongo_db["users"].find_one({"username": rx_u}, {"user_id": 1})
+                    if found_u and found_u.get("user_id"):
+                        user_id = int(found_u["user_id"])
+                        sids = self.get_supplier_user_ids()
+                        if user_id not in sids:
+                            sids.append(user_id)
+                            self.set_supplier_user_ids(sids, sync_mongo=True)
+
                 if user_id:
-                    upd: dict[str, object] = {"is_supplier": True, "updated_at": self._now_iso()}
+                    upd: dict[str, object] = {"is_supplier": True, "updated_at": now_iso}
                     if category:
                         upd["supplier_category"] = category[:180]
                     if uname:
                         upd["username"] = uname
+                    if pos_fams:
+                        upd["supplier_products"] = pos_fams
                     self._mongo_db["ai_customers"].update_one({"user_id": int(user_id)}, {"$set": upd}, upsert=True)
+
                 cfg = self._mongo_db["ai_support_config"].find_one({"_id": "main"}, {"supplier_directory": 1}) or {}
                 directory = [dict(x) for x in (cfg.get("supplier_directory") or []) if isinstance(x, dict)]
                 matched = False
@@ -497,15 +528,85 @@ class SupportStorage:
                             item["username"] = uname
                         if category:
                             item["note"] = category[:180]
+                        existing_prods = [str(x).lower() for x in (item.get("products") or []) if str(x).strip()]
+                        for f in pos_fams:
+                            if f not in existing_prods:
+                                existing_prods.append(f)
+                        if existing_prods:
+                            item["products"] = existing_prods
+                        existing_excl = [str(x).lower() for x in (item.get("excluded_products") or []) if str(x).strip()]
+                        for f in neg_fams:
+                            if f not in existing_excl:
+                                existing_excl.append(f)
+                        if existing_excl:
+                            item["excluded_products"] = existing_excl
                         matched = True
                         break
                 if not matched:
-                    directory.append({"user_id": int(user_id or 0), "username": uname, "note": category[:180]})
+                    directory.append(
+                        {
+                            "user_id": int(user_id or 0),
+                            "username": uname,
+                            "note": category[:180],
+                            "products": pos_fams,
+                            "excluded_products": neg_fams,
+                        }
+                    )
                 self._mongo_db["ai_support_config"].update_one(
                     {"_id": "main"}, {"$set": {"supplier_directory": directory[-50:]}}, upsert=True
                 )
+
+                # Pin supplier_username directly onto matching MongoDB products docs + queue awaiting tickets
+                if pos_fams and uname:
+                    import re as _re
+                    fam_kws = {f for f in pos_fams}
+                    for fam_key, kws in _PRODUCT_FAMILIES:
+                        if fam_key in fam_kws:
+                            fam_kws.update(kws)
+                    rx_p = "|".join(_re.escape(f) for f in fam_kws if len(f) >= 2)
+                    if rx_p:
+                        p_rx = {"$regex": rx_p, "$options": "i"}
+                        self._mongo_db["products"].update_many(
+                            {"$or": [{"name_en": p_rx}, {"name_ar": p_rx}]},
+                            {"$set": {"supplier_username": uname, "supplier_user_id": int(user_id or 0)}},
+                        )
+                    pos_set = set(pos_fams)
+                    for tk in list(self._mongo_db["ai_replacement_tickets"].find({"status": "awaiting_owner_supplier"})):
+                        tk_pname = str(tk.get("product_name") or "")
+                        tk_fams = set(_extract_product_families(tk_pname))
+                        if (tk_fams & pos_set) or any(f in tk_pname.lower() for f in pos_fams):
+                                upd_tk = self._mongo_db["ai_replacement_tickets"].find_one_and_update(
+                                    {"_id": tk["_id"], "status": "awaiting_owner_supplier"},
+                                    {"$set": {"status": "awaiting_supplier", "supplier_username": uname.lower(), "supplier_user_id": int(user_id or 0), "updated_at": now_iso}},
+                                )
+                                if upd_tk:
+                                    sup_msg = (
+                                        f"Hello, we have an issue with an order ({tk.get('order_id')}).\n"
+                                        f"Product: {tk.get('product_name')}\n"
+                                        f"Delivered item/key: {tk.get('delivered_item')}\n"
+                                        f"Issue: {tk.get('issue_summary')}\n"
+                                        "Please check the attached proof/details and provide a replacement or solution as soon as possible. Thank you!"
+                                    )
+                                    self._mongo_db["ai_support_config"].update_one(
+                                        {"_id": "main"},
+                                        {
+                                            "$push": {
+                                                "pending_sends": {
+                                                    "target_id": int(user_id or 0),
+                                                    "username": uname,
+                                                    "text": sup_msg,
+                                                    "proof_from_user_id": int(tk.get("customer_user_id") or 0),
+                                                    "proof_msg_ids": [int(x) for x in (tk.get("proof_media_msg_ids") or []) if str(x).isdigit()][-6:],
+                                                }
+                                            },
+                                            "$set": {"updated_at": now_iso},
+                                        },
+                                        upsert=True,
+                                    )
+                                    dispatched_tickets.append(str(tk["_id"]))
             except Exception:
                 pass
+        return dispatched_tickets
 
     def set_evolved_knowledge(self, items: list[dict], sync_mongo: bool = True) -> None:
         normalized: list[dict[str, str]] = []

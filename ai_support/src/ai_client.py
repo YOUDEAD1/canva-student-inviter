@@ -526,7 +526,7 @@ class AIClient:
             f"1.7 **الوعي الزمني الحي ({cur_year}/{next_year}) + البحث المباشر والتطور الذاتي**: يُمنع منعاً باتاً الجمود في سنة تدريب قديمة أو الادعاء أن أحدث موديلات الذكاء الاصطناعي هي GPT-4o أو Claude 3.5 أو Gemini 1.5! عندما يذكر العميل موديلات أو تحديثات جديدة لعام {cur_year}/{next_year} (مثل GPT-5.x أو Codex أو Claude 4.x / Opus / Sonnet أو Gemini 3.8 / Gemini 4 أو Grok أو Manus أو تغييرات المنصات/العملات)، أو عند الشك في أي معلومة حديثة، **استخدمي أداة `search_web` فوراً** للتحقق من أحدث أخبار ومعلومات الويب اليوم ({today_str}) ثم أجيبي بحداثة وذكاء. وإذا تحققتِ من معلومة تقنية أو تحديث مهم عبر `search_web`، يمكنك حفظها بأداة `learn_verified_update` لتطوري معرفتك للمحادثات القادمة.\n"
             "2. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو طلب تعويضاً أو شرحاً لطريقة الدخول، استخدم `lookup_order`: **إذا ظهر `verified: false` (أي أن الطلب مسجل بحساب تليجرام آخر)، اطلب من العميل إرسال الإيميل الخاص بالطلب للتحقق أولاً ثم مرّره في `lookup_order(query=..., verification_email=...)` ولا تكشف أي بيانات قبل التحقق.** وعند التحقق (`verified: true`): قارن وقت أول رسالة شكوى (`complaint_time_iso`) مع وقت انتهاء الضمان (`warranty_expires_at` / `warranty_expired_at_complaint`). **إذا طلب العميل شرحاً لصيغة الحساب المُسلّم (أو كان من 3 أجزاء مفصولة بـ `:` أو `|` كما في `format_hint`)، اشرح له بوضوح أن الجزء الأول هو الإيميل، والجزء الثاني هو الباسورد، والجزء الثالث هو موقع/رابط استخراج كود الـ OTP.** وإذا أرسل العميل صورة فيها خطأ من طرفه (مثل كتابة إيميل خاطئ مثل `@yahoo.com` بدلاً من `delivered_email`)، نبّهه فوراً وأرسل له الإيميل الصحيح وكلمة السر من `delivered_credentials` ليعدّله ويجرّب مرة أخرى.\n"
             "2.1 **التعويض التلقائي المتكامل عبر المورّد (`request_supplier_replacement` / `complete_supplier_replacement`)**:\n"
-            "   - **عند العميل**: إذا كان الطلب موثّقاً (`verified: true`) والضمان لا يزال سارياً (أو استلم كمية/فئة أقل مثل 100$ بدل 500$) وطلب العميل تعويضاً/استبدالاً: إذا كانت مشكلة حساب/رصيد/خطأ دخول ولم يرسل العميل صورة/لقطة شاشة للدليل بعد (`proof_photos_count == 0` ولم يرفق صورة في هذه الرسالة)، اطلبي منه إرسال صورة المشكلة أولاً ما لم يوضّح عدم القدرة؛ وفور وجود الصورة أو الدليل، استدعِ `request_supplier_replacement(order_id, issue_summary)` فوراً! تقوم الأداة تلقائياً بجلب وإرفاق صور دليل العميل وإرسالها مع تفاصيل الطلب مباشرة للمورّد دون كشف هوية العميل، وتفتح تذكرة متابعة — ثم أخبري العميل بلطف أن طلبه مع الأدلة رُفع للمزود وسيصله البديل هنا فور وصوله.\n"
+            "   - **عند العميل**: إذا كان الطلب موثّقاً (`verified: true`) والضمان لا يزال سارياً (أو استلم كمية/فئة أقل مثل 100$ بدل 500$) وطلب العميل تعويضاً/استبدالاً: إذا كانت مشكلة حساب/رصيد/خطأ دخول ولم يرسل العميل صورة/لقطة شاشة للدليل بعد (`proof_photos_count == 0` ولم يرفق صورة في هذه الرسالة)، اطلبي منه إرسال صورة المشكلة أولاً ما لم يوضّح عدم القدرة؛ وفور وجود الصورة أو الدليل، استدعِ `request_supplier_replacement(order_id, issue_summary)` فوراً! تقوم الأداة تلقائياً بتحديد مزوّد هذا المنتج بالتحديد (وإرفاق صور العميل)، وإذا لم يكن مزوّد المنتج معروفاً بعد (`needs_owner_supplier: true`) ترسل سؤالاً للمالك بالبوت لتعليمه للمرات القادمة وتُبقي التذكرة مفتوحة للمتابعة — أخبري العميل بلطف أن طلبه مع الأدلة قيد المعالجة والمتابعة مع القسم المختص وسيصله الحل هنا.\n"
             "   - **عند المورّد (`[تذاكر التعويض المنتظِرة رد هذا المزوّد الآن]`)**:\n"
             "     • إذا أرسل المزوّد **كوداً / رابطاً / حساباً بديلاً** لإحدى التذاكر المفتوحة، استدعِ فوراً `complete_supplier_replacement(ticket_id, replacement_payload, customer_message, resolution_type='replacement')` لتسليمه تلقائياً للعميل بلغته دون أي ذكر للمزود.\n"
             "     • **هام جداً عند استرداد المبلغ من المزوّد (`Refunded` / صورة لوحة فيها `$0.30` إلخ)**: المبلغ الظاهر عند المزوّد هو **سعر الجملة الخاص بالمتجر وممنوع تماماً ذكره للعميل أو استخدامه!** وممنوع إخبار العميل بحدوث استرداد بدون استدعاء الأداة! استدعِ فوراً `complete_supplier_replacement(ticket_id=..., replacement_payload='Refunded', resolution_type='refund')` — الأداة تحسب تلقائياً **السعر الفعلي الذي دفعه العميل** وتضيفه مباشرة إلى رصيده في البوت وترسل إشعار البوت للعميل والأدمن معاً! وإذا رفض المزوّد فاستدعِ `escalate_supplier_ticket`.\n"
@@ -973,6 +973,19 @@ class AIClient:
             )
             if res.get("needs_escalate"):
                 self._force_escalate = True
+            if res.get("needs_owner_supplier") and self._bot_notify_cb is not None:
+                try:
+                    await self._bot_notify_cb(
+                        target_uid=int(customer_user_id),
+                        amount_usd=0.0,
+                        tx_id=str(res.get("order_id") or order_id),
+                        method_label=str(res.get("product_name") or ""),
+                        new_balance=0.0,
+                        notice_kind="unknown_supplier",
+                        extra_note=f"Ticket {res.get('ticket_id','')} | ID:{res.get('product_id','')} | {issue[:120]}",
+                    )
+                except Exception:
+                    pass
             if res.get("ok") and res.get("needs_bot_notify") and self._bot_notify_cb is not None:
                 try:
                     await self._bot_notify_cb(
@@ -1000,6 +1013,19 @@ class AIClient:
             )
             if res.get("needs_escalate"):
                 self._force_escalate = True
+            if res.get("needs_owner_supplier") and self._bot_notify_cb is not None:
+                try:
+                    await self._bot_notify_cb(
+                        target_uid=int(customer_user_id),
+                        amount_usd=0.0,
+                        tx_id=str(res.get("order_id") or order_id),
+                        method_label=str(res.get("product_name") or ""),
+                        new_balance=0.0,
+                        notice_kind="unknown_supplier",
+                        extra_note=f"Ticket {res.get('ticket_id','')} | ID:{res.get('product_id','')} | {issue[:120]}",
+                    )
+                except Exception:
+                    pass
             if res.get("ok") and not res.get("already_exists") and res.get("supplier_message"):
                 sent_ok = False
                 proofs_cnt = 0
@@ -1054,6 +1080,19 @@ class AIClient:
             )
             if res.get("needs_escalate"):
                 self._force_escalate = True
+            if res.get("needs_owner_supplier") and self._bot_notify_cb is not None:
+                try:
+                    await self._bot_notify_cb(
+                        target_uid=int(customer_user_id),
+                        amount_usd=0.0,
+                        tx_id=str(res.get("order_id") or order_id),
+                        method_label=str(res.get("product_name") or ""),
+                        new_balance=0.0,
+                        notice_kind="unknown_supplier",
+                        extra_note=f"Ticket {res.get('ticket_id','')} | ID:{res.get('product_id','')} | {issue[:120]}",
+                    )
+                except Exception:
+                    pass
             if res.get("ok"):
                 c_uid = int(res["customer_user_id"])
                 c_uname = str(res.get("customer_username") or "")

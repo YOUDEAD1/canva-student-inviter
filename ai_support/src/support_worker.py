@@ -749,10 +749,12 @@ class SupportWorker:
         """Persist rules/suppliers sent by the owner inside Saved Messages and confirm back."""
         try:
             terms = self._storage.get_confidential_terms()
+            dispatched_all: list[str] = []
             for mh in re.finditer(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_]{4,})", text):
                 h = mh.group(1)
                 if h.lower() not in SAFE_PUBLIC_HANDLES and any(k in text for k in ("مزود", "مزوّد", "مورد", "supplier")):
-                    self._storage.register_known_supplier(username=h, category=text[:140])
+                    d_tks = self._storage.register_known_supplier(username=h, category=text[:140])
+                    dispatched_all.extend(d_tks)
             res = await self._ai.distill_evolution_lesson(
                 "تعليمات مباشرة من المالك في الشات",
                 "",
@@ -777,10 +779,11 @@ class SupportWorker:
                     source="owner_saved_chat",
                 )
             self._storage.add_admin_ai_rule(saved_summary)
+            extra = f"\n📨 تم تحويل التذاكر المعلقة للمزوّد: {', '.join(dispatched_all)}" if dispatched_all else ""
             if self.is_connected and self._self_id:
                 await self.send_manual_reply(
                     self._self_id,
-                    f"✅ تم حفظ وتثبيت التعليمات في قاعدة البيانات:\n• {saved_summary}",
+                    f"✅ تم حفظ وتثبيت التعليمات في قاعدة البيانات:\n• {saved_summary}{extra}",
                     mark_as_ai=True,
                 )
         except Exception as exc:

@@ -52,10 +52,31 @@ class MongoWorkerRunner:
         method_label: str,
         new_balance: float,
         notice_kind: str = "deposit",
+        extra_note: str = "",
     ) -> None:
-        """Send Store Bot user receipt & Admin alert when credit/refund executes outside bot.py."""
+        """Send Store Bot user receipt & Admin/Owner alerts for deposits, refunds, or unknown supplier questions."""
         url = f"https://api.telegram.org/bot{self._config.tg_bot_token}/sendMessage"
-        is_refund = str(notice_kind).lower() == "refund"
+        kind = str(notice_kind).lower()
+        if kind == "unknown_supplier":
+            ask_msg = (
+                f"❓ <b>مطلوب تحديد مزوّد المنتج للتعويض (سيُحفظ للمستقبل)</b>\n\n"
+                f"📦 المنتج: <b>{html.escape(method_label)}</b>\n"
+                f"🧾 الطلب: <code>{html.escape(tx_id[:64])}</code>\n"
+                f"👤 العميل: <code>{int(target_uid)}</code>\n"
+                f"📝 التفاصيل: {html.escape(extra_note[:220])}\n\n"
+                f"✏️ <b>لتعليمه الآن وللمستقبل</b> افتح <b>Admin AI</b> (أو اكتب في الرسائل المحفوظة بحساب الدعم):\n"
+                f"<code>مزود منتج {html.escape(method_label[:40])} هو @username</code>\n"
+                f"وسأحفظه في قاعدة البيانات للأبد وأرسل له الطلب مع الصور تلقائياً!"
+            )
+            admin_ids = await asyncio.to_thread(self._get_all_admin_ids)
+            for admin_id in admin_ids:
+                try:
+                    await self._http.post(url, json={"chat_id": admin_id, "text": ask_msg, "parse_mode": "HTML"})
+                except Exception:
+                    pass
+            return
+
+        is_refund = kind == "refund"
         try:
             u_doc = await asyncio.to_thread(
                 lambda: self._db["users"].find_one({"user_id": int(target_uid)}, {"lang": 1, "ui_lang": 1, "username": 1}) or {}

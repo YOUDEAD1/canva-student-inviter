@@ -59,6 +59,79 @@ _STORE_DEFAULT_SUPPLIERS: dict[str, str] = {
     "insightxpro": "insightXpro_bot",
 }
 
+_PRODUCT_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("chatgpt", ("chatgpt", "gpt", "شات جي بي تي", "شات جبت")),
+    ("manus", ("manus", "مانوس")),
+    ("replit", ("replit", "ربلت", "ريبلت")),
+    ("joinsecret", ("joinsecret", "join secret", "جوين سيكريت")),
+    ("capcut", ("capcut", "كاب كات", "كابكت")),
+    ("bolt", ("bolt.new", "bolt", "بولت")),
+    ("lovable", ("lovable", "لوفابل")),
+    ("granola", ("granola", "جرانولا")),
+    ("gemini", ("gemini", "google ai", "جيميني", "جمني")),
+    ("claude", ("claude", "كلود")),
+    ("canva", ("canva", "كانفا")),
+    ("elevenlabs", ("elevenlabs", "eleven labs", "اليفن")),
+    ("osn", ("osn",)),
+    ("netflix", ("netflix", "نتفلكس", "نتفليكس")),
+    ("prime", ("prime video", "amazon prime", "برايم")),
+    ("grok", ("grok", "supergrok", "جروك")),
+    ("adobe", ("adobe", "ادوبي")),
+    ("figma", ("figma", "فيجما")),
+    ("notion", ("notion", "نوشن")),
+    ("coursera", ("coursera", "كورسيرا")),
+    ("youtube", ("youtube", "يوتيوب")),
+    ("spotify", ("spotify", "سبوتيفاي")),
+    ("discord", ("discord", "nitro", "ديسكورد")),
+    ("xbox", ("xbox", "game pass")),
+    ("higgsfield", ("higgsfield",)),
+    ("kling", ("kling",)),
+    ("muse", ("muse",)),
+    ("hotmail", ("hotmail", "outlook", "هوتميل")),
+    ("gmail", ("gmail",)),
+    ("codex", ("codex",)),
+)
+
+_NEGATED_RULE_RX = re.compile(
+    r"(?:لا\s+علاقة|ليس\s+(?:مزود|مورد|مسؤول)|غير\s+مسؤول|ممنوع\s+(?:تعويض|تحويل)|باستثناء|عدا\b|not\s+for\b|except\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_product_families(text: str) -> list[str]:
+    low = (text or "").lower()
+    if not low.strip():
+        return []
+    found: list[str] = []
+    for fam, kws in _PRODUCT_FAMILIES:
+        for kw in kws:
+            if kw in low:
+                if fam not in found:
+                    found.append(fam)
+                break
+    return found
+
+
+def _split_pos_neg_families(text: str) -> tuple[list[str], list[str]]:
+    pos: list[str] = []
+    neg: list[str] = []
+    for clause in re.split(r"[.\n؛!]+", str(text or "")):
+        c = clause.strip()
+        if not c:
+            continue
+        fams = _extract_product_families(c)
+        if not fams:
+            continue
+        if _NEGATED_RULE_RX.search(c):
+            for f in fams:
+                if f not in neg:
+                    neg.append(f)
+        else:
+            for f in fams:
+                if f not in pos:
+                    pos.append(f)
+    return pos, neg
+
 
 def _normalize_tx_id(tx_id: str) -> str:
     """Match Lara-store/bot.py normalize_tx_id exactly."""
@@ -1620,7 +1693,7 @@ class StoreAdapter:
 
     @staticmethod
     def _resolve_order_supplier_sync(db: Any, order_id: str, customer_user_id: int) -> dict[str, Any]:
-        """Resolve an order's store source, product, delivered item, warranty state, and supplier Telegram account."""
+        """Resolve an order's store source, product, delivered item, warranty state, and exact supplier Telegram account."""
         oid = (order_id or "").strip()
         ord_doc = None
         source_col = ""
@@ -1641,6 +1714,7 @@ class StoreAdapter:
         sup_uid = 0
         store_name = "LARA STOCK"
         pname = str(ord_doc.get("product_name") or "")
+        prod_id = str(ord_doc.get("product_id") or "")
         ext_oid = str(ord_doc.get("ext_order_id") or "")
         raw_codes = ord_doc.get("codes") if "codes" in ord_doc else ord_doc.get("code_delivered")
         delivered = "\n".join(str(x) for x in raw_codes) if isinstance(raw_codes, list) else str(raw_codes or "")
@@ -1661,21 +1735,96 @@ class StoreAdapter:
                 if not sup_uname and store_name.startswith("@"):
                     sup_uname = store_name.lstrip("@")
         else:
-            # Local/ChatGPT product -> check admin_ai_rules for product keywords & supplier handles
-            if not pname and ord_doc.get("product_id"):
-                pr = db["products"].find_one({"id": str(ord_doc["product_id"])}, {"name_ar": 1, "name_en": 1}) or {}
-                pname = str(pr.get("name_en") or pr.get("name_ar") or ord_doc.get("product_id"))
-            cfg = db["ai_support_config"].find_one({"_id": "main"}, {"admin_ai_rules": 1}) or {}
+            pr: dict[str, Any] = {}
+            if prod_id:
+                pr = db["products"].find_one(
+                    {"id": {"$in": [prod_id, int(prod_id)]} if prod_id.isdigit() else prod_id},
+                    {"name_ar": 1, "name_en": 1, "supplier_username": 1, "supplier_user_id": 1},
+                ) or {}
+                if not pname:
+                    pname = str(pr.get("name_en") or pr.get("name_ar") or prod_id)
+
+            # Priority 1: Supplier pinned directly on the product document
+            if pr.get("supplier_username") or pr.get("supplier_user_id"):
+                sup_uname = str(pr.get("supplier_username") or "").strip().lstrip("@")
+                try:
+                    sup_uid = int(pr.get("supplier_user_id") or 0)
+                except (TypeError, ValueError):
+                    sup_uid = 0
+
+            target_fams = _extract_product_families(pname)
+            target_set = set(target_fams)
             low_p = pname.lower()
-            for r in cfg.get("admin_ai_rules") or []:
-                rs = str(r)
-                if ("chatgpt" in low_p or "gpt" in low_p or "شات جي بي تي" in rs) and "@" in rs:
-                    m_h = re.findall(r"@([A-Za-z0-9_]{4,})", rs)
-                    if m_h:
-                        sup_uname = m_h[-1]
+
+            # Priority 2: Structured supplier_directory (matched STRICTLY by product family or explicit keyword)
+            cfg = db["ai_support_config"].find_one(
+                {"_id": "main"}, {"admin_ai_rules": 1, "evolved_knowledge": 1, "supplier_directory": 1}
+            ) or {}
+            excluded_handles: set[str] = set()
+            if not sup_uname and not sup_uid:
+                best_score = 0
+                for item in cfg.get("supplier_directory") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    uh = str(item.get("username") or "").strip().lstrip("@")
+                    uid_i = int(item.get("user_id") or 0) if str(item.get("user_id") or "").lstrip("-").isdigit() else 0
+                    if not uh and not uid_i:
+                        continue
+                    excl_fams = set(
+                        _extract_product_families(" ".join(str(x) for x in (item.get("excluded_products") or [])))
+                    )
+                    note_pos, note_neg = _split_pos_neg_families(str(item.get("note") or ""))
+                    excl_fams.update(note_neg)
+                    if target_set & excl_fams:
+                        if uh:
+                            excluded_handles.add(uh.lower())
+                        continue
+                    raw_prods = [str(x).strip().lower() for x in (item.get("products") or []) if str(x).strip()]
+                    entry_fams = set(_extract_product_families(" ".join(raw_prods))) | set(note_pos)
+                    score = len(target_set & entry_fams) * 10
+                    for tok in raw_prods:
+                        if len(tok) >= 4 and tok in low_p:
+                            score += 5
+                    if score > best_score:
+                        best_score = score
+                        sup_uname = uh
+                        sup_uid = uid_i
+
+            # Priority 3: Admin rules & evolved knowledge (STRICTLY require product overlap in non-negated clause)
+            if not sup_uname and not sup_uid and target_set:
+                ek_texts = [
+                    str(it.get("lesson") or "")
+                    for it in (cfg.get("evolved_knowledge") or [])
+                    if isinstance(it, dict)
+                ]
+                for rule_str in [*(str(x) for x in (cfg.get("admin_ai_rules") or [])), *ek_texts]:
+                    if "@" not in rule_str:
+                        continue
+                    for clause in re.split(r"[.\n؛!]+", rule_str):
+                        c = clause.strip()
+                        if not c or "@" not in c:
+                            continue
+                        handles_in_c = [
+                            h for h in re.findall(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_]{4,})", c)
+                            if h.lower() not in {"lara_v2", "larastock", "larastock_bot", "larastockbot"}
+                        ]
+                        if not handles_in_c:
+                            continue
+                        clause_fams = set(_extract_product_families(c))
+                        if not (clause_fams & target_set):
+                            continue
+                        if _NEGATED_RULE_RX.search(c):
+                            for h in handles_in_c:
+                                excluded_handles.add(h.lower())
+                            continue
+                        cand = handles_in_c[-1]
+                        if cand.lower() not in excluded_handles:
+                            sup_uname = cand
+                            break
+                    if sup_uname:
                         break
 
-        if sup_uname:
+        if sup_uname and not sup_uid:
             rx = {"$regex": f"^{re.escape(sup_uname)}$", "$options": "i"}
             for col in ("ai_customers", "users"):
                 u_s = db[col].find_one({"username": rx}, {"user_id": 1, "username": 1})
@@ -1689,6 +1838,7 @@ class StoreAdapter:
             "source_collection": source_col,
             "order_id": str(ord_doc.get("order_id") or oid),
             "ext_order_id": ext_oid,
+            "product_id": prod_id,
             "product_name": pname,
             "delivered_item": delivered[:220],
             "store_name": store_name,
@@ -1733,7 +1883,7 @@ class StoreAdapter:
                 return {"ok": False, "warranty_expired": True, "error": f"انتهى ضمان الطلب `{matched.order_id}` ({matched.warranty_details})."}
 
             existing = db["ai_replacement_tickets"].find_one(
-                {"order_id": matched.order_id, "status": {"$in": ["awaiting_supplier", "delivered_to_customer"]}}
+                {"order_id": matched.order_id, "status": {"$in": ["awaiting_supplier", "delivered_to_customer", "refunded_to_customer", "awaiting_owner_supplier"]}}
             )
             if existing:
                 return {
@@ -1744,20 +1894,48 @@ class StoreAdapter:
                     "message": "تذكرة الاستبدال لهذا الطلب مسجلة مسبقاً وتحت المتابعة.",
                 }
 
-            sup = self._resolve_order_supplier_sync(db, matched.order_id, customer_user_id)
-            if not sup.get("ok") or (not sup.get("supplier_username") and not sup.get("supplier_user_id")):
-                return {
-                    "ok": False,
-                    "needs_escalate": True,
-                    "error": "لم يتم العثور على يوزر مزوّد مرتبط بهذا المنتج؛ حوّل الطلب للأدمن عبر [ESCALATE].",
-                }
-
             cu = db["ai_customers"].find_one(
                 {"user_id": int(customer_user_id)}, {"username": 1, "proof_media_msg_ids": 1}
             ) or db["users"].find_one({"user_id": _uid_query(customer_user_id)}, {"username": 1}) or {}
             cust_uname = str(cu.get("username") or "").lstrip("@")
             proof_ids = [int(x) for x in (cu.get("proof_media_msg_ids") or []) if str(x).isdigit()][-6:]
             ticket_id = f"REP_{int(time.time())}_{matched.order_id[-6:]}"
+
+            sup = self._resolve_order_supplier_sync(db, matched.order_id, customer_user_id)
+            if not sup.get("ok") or (not sup.get("supplier_username") and not sup.get("supplier_user_id")):
+                pending_ticket = {
+                    "_id": ticket_id,
+                    "customer_user_id": int(customer_user_id),
+                    "customer_username": cust_uname,
+                    "customer_lang": customer_lang,
+                    "order_id": matched.order_id,
+                    "ext_order_id": sup.get("ext_order_id", "") if sup.get("ok") else "",
+                    "product_id": sup.get("product_id", "") if sup.get("ok") else "",
+                    "product_name": matched.product_name or (sup.get("product_name", "") if sup.get("ok") else ""),
+                    "delivered_item": sup.get("delivered_item", "") if sup.get("ok") else "",
+                    "issue_summary": issue_summary[:350],
+                    "supplier_user_id": 0,
+                    "supplier_username": "",
+                    "store_source": sup.get("store_name", "LARA STOCK") if sup.get("ok") else "LARA STOCK",
+                    "proof_media_msg_ids": proof_ids,
+                    "proofs_forwarded_count": 0,
+                    "status": "awaiting_owner_supplier",
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+                db["ai_replacement_tickets"].insert_one(pending_ticket)
+                return {
+                    "ok": False,
+                    "needs_owner_supplier": True,
+                    "needs_escalate": True,
+                    "ticket_id": ticket_id,
+                    "order_id": matched.order_id,
+                    "product_id": pending_ticket["product_id"],
+                    "product_name": pending_ticket["product_name"],
+                    "customer_user_id": int(customer_user_id),
+                    "error": f"لم يُحدد مزوّد للمنتج `{pending_ticket['product_name']}` بعد؛ تم حفظ التذكرة ({ticket_id}) وإرسال سؤال للمالك بالبوت لتحديد المزوّد وحفظه مستقبلاً.",
+                }
+
             ticket = {
                 "_id": ticket_id,
                 "customer_user_id": int(customer_user_id),
@@ -1765,6 +1943,7 @@ class StoreAdapter:
                 "customer_lang": customer_lang,
                 "order_id": matched.order_id,
                 "ext_order_id": sup.get("ext_order_id", ""),
+                "product_id": sup.get("product_id", ""),
                 "product_name": matched.product_name or sup.get("product_name", ""),
                 "delivered_item": sup.get("delivered_item", ""),
                 "issue_summary": issue_summary[:350],
