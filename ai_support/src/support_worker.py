@@ -108,6 +108,35 @@ class SupportWorker:
             return True, out_ext, mime or "video/mp4"
         return False, "", ""
 
+    @staticmethod
+    def _classify_audio_message(msg: Any) -> tuple[bool, str]:
+        """Detect Telegram voice notes or audio files so Gemini can hear them directly."""
+        if msg is None:
+            return False, ""
+        if getattr(msg, "voice", None) is not None:
+            return True, "audio/ogg"
+        if getattr(msg, "audio", None) is not None:
+            doc = getattr(msg, "document", None) or getattr(msg, "audio", None)
+            mime = str(getattr(doc, "mime_type", "") or "").lower()
+            return True, mime if mime.startswith("audio/") else "audio/mpeg"
+        doc = getattr(msg, "document", None)
+        if doc is not None:
+            mime = str(getattr(doc, "mime_type", "") or "").lower()
+            if mime.startswith("audio/"):
+                return True, mime
+        return False, ""
+
+    @staticmethod
+    def _has_deposit_keywords(text: str) -> bool:
+        t = (text or "").lower()
+        return bool(
+            re.search(
+                r"(?:txid|tx\s*id|hash|trc20|bep20|erc20|usdt|binance|bybit|toncoin|\bton\b|\bltc\b|"
+                r"تحويل|حول[تـ]|إيداع|ايداع|شحن\s*رصيد|رصيدي?\s*(?:ما\s*وصل|لم\s*يصل)|محفظة|ايصال\s*تحويل|wallet\s*transfer|deposit)",
+                t,
+            )
+        )
+
     def _record_customer_media_cache(
         self,
         user_id: int,
@@ -838,6 +867,10 @@ class SupportWorker:
 
         text = (event.message.message or "").strip()
         is_proof_media, p_ext, p_mime = self._classify_visual_proof(event.message)
+        is_audio_msg, audio_mime = self._classify_audio_message(event.message)
+        deposit_context_now = self._has_deposit_keywords(text) or any(
+            self._has_deposit_keywords(m.content) for m in self._storage.get_recent_messages(user_id, 6) if m.role == "user"
+        )
         if is_proof_media:
             try:
                 raw_bytes = await event.message.download_media(bytes)
@@ -851,12 +884,20 @@ class SupportWorker:
                         self._pending_images[user_id] = (b64, p_mime)
                     self._storage.update_customer_evidence(
                         user_id,
-                        wallet_proof_seen=p_mime.startswith("image/"),
-                        wallet_note=text[:180] or f"uploaded_{p_ext}",
+                        wallet_proof_seen=bool(p_mime.startswith("image/") and deposit_context_now),
+                        wallet_note=(text[:180] or f"uploaded_{p_ext}") if deposit_context_now else "",
                         proof_msg_id=getattr(event.message, "id", None),
                     )
             except Exception as exc:
                 logger.warning("Failed to download incoming proof media from %s: %s", user_id, exc)
+        elif is_audio_msg:
+            try:
+                raw_audio = await event.message.download_media(bytes)
+                if isinstance(raw_audio, (bytes, bytearray)) and 0 < len(raw_audio) <= 6 * 1024 * 1024:
+                    b64_a = base64.b64encode(bytes(raw_audio)).decode("ascii")
+                    self._pending_images[user_id] = (b64_a, audio_mime)
+            except Exception as exc:
+                logger.warning("Failed to download incoming audio from %s: %s", user_id, exc)
 
         if text:
             m_tx = re.search(r"\b(?:0x)?[0-9a-fA-F]{64}\b", text)
@@ -867,11 +908,15 @@ class SupportWorker:
                     tx_id=m_tx.group(0) if m_tx else "",
                 )
 
-        if event.message.document:
+        if event.message.document and not is_proof_media and not is_audio_msg:
             await self._maybe_index_document(event.message, user_id, username, full_name)
 
         if not text:
-            if event.message.media:
+            if is_audio_msg:
+                text = "[Customer sent a voice/audio message]"
+            elif is_proof_media:
+                text = "[Customer sent an image/attachment]"
+            elif event.message.media:
                 text = "[Customer sent an image/attachment]"
             else:
                 return
@@ -922,23 +967,38 @@ class SupportWorker:
         # Fetch live recent messages directly from Telegram so AI always sees the full thread
         live_msgs = []
         live_proof_ids: list[int] = []
+        has_recent_dep_kw = False
         try:
             now_utc = datetime.now(timezone.utc)
             async for m in self._client.iter_messages(user_id, limit=25):
                 if m is None:
                     continue
-                if m.document:
+                is_p, _, _ = self._classify_visual_proof(m)
+                is_aud, aud_mime = self._classify_audio_message(m)
+                if m.document and not is_p and not is_aud:
                     await self._maybe_index_document(m, user_id, customer.username or "", customer.full_name)
                 m_dt = m.date
                 if m_dt is not None and m_dt.tzinfo is None:
                     m_dt = m_dt.replace(tzinfo=timezone.utc)
                 if not m.out and getattr(m, "id", None):
-                    is_p, _, _ = self._classify_visual_proof(m)
                     if is_p and (m_dt is None or (now_utc - m_dt) <= timedelta(hours=48)):
                         live_proof_ids.append(int(m.id))
                 m_text = (m.message or "").strip()
-                if not m_text and m.media:
-                    m_text = "[Customer sent an image/attachment]" if not m.out else "[Sent attachment]"
+                if not m.out and m_text and (m_dt is None or (now_utc - m_dt) <= timedelta(hours=48)):
+                    if self._has_deposit_keywords(m_text):
+                        has_recent_dep_kw = True
+                if not m_text:
+                    if is_aud:
+                        m_text = "[Customer sent a voice/audio message]" if not m.out else "[Sent voice/audio]"
+                        if not m.out and user_id not in self._pending_images and hasattr(m, "download_media"):
+                            try:
+                                raw_a = await m.download_media(bytes)
+                                if isinstance(raw_a, (bytes, bytearray)) and 0 < len(raw_a) <= 6 * 1024 * 1024:
+                                    self._pending_images[user_id] = (base64.b64encode(bytes(raw_a)).decode("ascii"), aud_mime)
+                            except Exception:
+                                pass
+                    elif m.media:
+                        m_text = "[Customer sent an image/attachment]" if not m.out else "[Sent attachment]"
                 if not m_text:
                     continue
                 m_ts = m_dt.isoformat() if m_dt else ""
@@ -948,7 +1008,7 @@ class SupportWorker:
                     m_text = f"[رد المالك البشري — له الأولوية القصوى]: {m_text}"
                 live_msgs.append((m_role, m_text, m_ts))
             for pid in reversed(live_proof_ids):
-                self._storage.update_customer_evidence(user_id, wallet_proof_seen=True, proof_msg_id=pid)
+                self._storage.update_customer_evidence(user_id, wallet_proof_seen=has_recent_dep_kw, proof_msg_id=pid)
         except Exception as exc:
             logger.warning("Live Telegram history fetch failed for %s: %s", user_id, exc)
 
