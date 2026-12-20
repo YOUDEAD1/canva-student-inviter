@@ -100,6 +100,8 @@ class SupportStorage:
                     "learned_examples": 1,
                     "admin_ai_rules": 1,
                     "evolved_knowledge": 1,
+                    "confidential_terms": 1,
+                    "supplier_user_ids": 1,
                     "support_gemini_model": 1,
                     "ai_sent_msg_ids": 1,
                     "human_sent_msg_ids": 1,
@@ -116,6 +118,8 @@ class SupportStorage:
                     "learned_examples",
                     "admin_ai_rules",
                     "evolved_knowledge",
+                    "confidential_terms",
+                    "supplier_user_ids",
                     "support_gemini_model",
                 ):
                     val = cfg.get(kv_key)
@@ -299,7 +303,7 @@ class SupportStorage:
         ).fetchone()
         return row["value"] if row else ""
 
-    def set_admin_ai_rules(self, rules: list[str]) -> None:
+    def set_admin_ai_rules(self, rules: list[str], sync_mongo: bool = False) -> None:
         cleaned = [str(r).strip() for r in (rules or []) if str(r).strip()]
         payload = json.dumps(cleaned, ensure_ascii=False)
         with self._conn:
@@ -310,6 +314,24 @@ class SupportStorage:
                 """,
                 (payload,),
             )
+        if sync_mongo and self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_support_config"].update_one(
+                    {"_id": "main"}, {"$set": {"admin_ai_rules": cleaned}}, upsert=True
+                )
+            except Exception:
+                pass
+
+    def add_admin_ai_rule(self, rule: str) -> bool:
+        cleaned = " ".join((rule or "").split())
+        if len(cleaned) < 6:
+            return False
+        cur = self.get_admin_ai_rules()
+        if any(cleaned.lower() == r.lower() for r in cur):
+            return False
+        cur.append(cleaned)
+        self.set_admin_ai_rules(cur[-35:], sync_mongo=True)
+        return True
 
     def get_admin_ai_rules(self) -> list[str]:
         raw = self._get_kv_json("admin_ai_rules", [])
@@ -324,8 +346,8 @@ class SupportStorage:
                 pass
         return rules
 
-    def set_confidential_terms(self, terms: list[str]) -> None:
-        cleaned = [str(t).strip() for t in (terms or []) if str(t).strip()]
+    def set_confidential_terms(self, terms: list[str], sync_mongo: bool = True) -> None:
+        cleaned = list(dict.fromkeys(str(t).strip() for t in (terms or []) if str(t).strip()))
         with self._conn:
             self._conn.execute(
                 """
@@ -334,12 +356,28 @@ class SupportStorage:
                 """,
                 (json.dumps(cleaned, ensure_ascii=False),),
             )
+        if sync_mongo and self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_support_config"].update_one(
+                    {"_id": "main"}, {"$set": {"confidential_terms": cleaned}}, upsert=True
+                )
+            except Exception:
+                pass
 
     def get_confidential_terms(self) -> list[str]:
         raw = self._get_kv_json("confidential_terms", [])
-        return [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+        items = [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+        if not items and self._mongo_db is not None:
+            try:
+                cfg = self._mongo_db["ai_support_config"].find_one({"_id": "main"}, {"confidential_terms": 1}) or {}
+                items = [str(x).strip() for x in (cfg.get("confidential_terms") or []) if str(x).strip()]
+                if items:
+                    self.set_confidential_terms(items, sync_mongo=False)
+            except Exception:
+                pass
+        return items
 
-    def set_supplier_user_ids(self, ids: list[int]) -> None:
+    def set_supplier_user_ids(self, ids: list[int], sync_mongo: bool = True) -> None:
         cleaned = sorted({int(x) for x in (ids or []) if x})
         with self._conn:
             self._conn.execute(
@@ -349,10 +387,125 @@ class SupportStorage:
                 """,
                 (json.dumps(cleaned),),
             )
+        if sync_mongo and self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_support_config"].update_one(
+                    {"_id": "main"}, {"$set": {"supplier_user_ids": cleaned}}, upsert=True
+                )
+            except Exception:
+                pass
 
     def get_supplier_user_ids(self) -> list[int]:
         raw = self._get_kv_json("supplier_user_ids", [])
-        return [int(x) for x in raw if str(x).lstrip("-").isdigit()] if isinstance(raw, list) else []
+        ids = [int(x) for x in raw if str(x).lstrip("-").isdigit()] if isinstance(raw, list) else []
+        if not ids and self._mongo_db is not None:
+            try:
+                cfg = self._mongo_db["ai_support_config"].find_one({"_id": "main"}, {"supplier_user_ids": 1}) or {}
+                ids = sorted({int(x) for x in (cfg.get("supplier_user_ids") or []) if str(x).lstrip("-").isdigit()})
+                if ids:
+                    self.set_supplier_user_ids(ids, sync_mongo=False)
+            except Exception:
+                pass
+        return ids
+
+    def append_contact_owner_note(
+        self,
+        user_id: int,
+        note: str,
+        is_supplier: Optional[bool] = None,
+    ) -> list[str]:
+        """Persist human-owner notes/instructions tied to a specific customer or supplier chat."""
+        uid = int(user_id)
+        cleaned = " ".join((note or "").split())[:260]
+        if len(cleaned) < 5:
+            return self.get_contact_owner_notes(uid)
+        key = f"owner_notes_{uid}"
+        cur = self._get_kv_json(key, [])
+        notes = [str(x) for x in cur if str(x).strip()] if isinstance(cur, list) else []
+        ts_lbl = self._now_iso()[:16].replace("T", " ")
+        entry = f"[{ts_lbl}] {cleaned}"
+        if not notes or notes[-1].split("] ", 1)[-1].lower() != cleaned.lower():
+            notes.append(entry)
+        notes = notes[-12:]
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv_store (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, json.dumps(notes, ensure_ascii=False)),
+            )
+        if self._mongo_db is not None:
+            try:
+                upd: dict[str, object] = {"owner_notes": notes, "updated_at": self._now_iso()}
+                if is_supplier is not None:
+                    upd["is_supplier"] = bool(is_supplier)
+                self._mongo_db["ai_customers"].update_one({"user_id": uid}, {"$set": upd}, upsert=True)
+            except Exception:
+                pass
+        return notes
+
+    def get_contact_owner_notes(self, user_id: int) -> list[str]:
+        uid = int(user_id)
+        raw = self._get_kv_json(f"owner_notes_{uid}", [])
+        notes = [str(x) for x in raw if str(x).strip()] if isinstance(raw, list) else []
+        if not notes and self._mongo_db is not None:
+            try:
+                doc = self._mongo_db["ai_customers"].find_one({"user_id": uid}, {"owner_notes": 1}) or {}
+                notes = [str(x) for x in (doc.get("owner_notes") or []) if str(x).strip()][-12:]
+                if notes:
+                    with self._conn:
+                        self._conn.execute(
+                            "INSERT OR IGNORE INTO kv_store (key, value) VALUES (?, ?)",
+                            (f"owner_notes_{uid}", json.dumps(notes, ensure_ascii=False)),
+                        )
+            except Exception:
+                pass
+        return notes
+
+    def register_known_supplier(self, user_id: int = 0, username: str = "", category: str = "") -> None:
+        uname = str(username or "").strip().lstrip("@")
+        if user_id:
+            sids = self.get_supplier_user_ids()
+            if int(user_id) not in sids:
+                sids.append(int(user_id))
+                self.set_supplier_user_ids(sids, sync_mongo=True)
+        if uname:
+            terms = self.get_confidential_terms()
+            if uname.lower() not in {t.lower() for t in terms}:
+                terms.append(uname)
+                self.set_confidential_terms(terms, sync_mongo=True)
+        if self._mongo_db is not None and (user_id or uname):
+            try:
+                if user_id:
+                    upd: dict[str, object] = {"is_supplier": True, "updated_at": self._now_iso()}
+                    if category:
+                        upd["supplier_category"] = category[:180]
+                    if uname:
+                        upd["username"] = uname
+                    self._mongo_db["ai_customers"].update_one({"user_id": int(user_id)}, {"$set": upd}, upsert=True)
+                cfg = self._mongo_db["ai_support_config"].find_one({"_id": "main"}, {"supplier_directory": 1}) or {}
+                directory = [dict(x) for x in (cfg.get("supplier_directory") or []) if isinstance(x, dict)]
+                matched = False
+                for item in directory:
+                    if (user_id and int(item.get("user_id") or 0) == int(user_id)) or (
+                        uname and str(item.get("username") or "").lstrip("@").lower() == uname.lower()
+                    ):
+                        if user_id:
+                            item["user_id"] = int(user_id)
+                        if uname:
+                            item["username"] = uname
+                        if category:
+                            item["note"] = category[:180]
+                        matched = True
+                        break
+                if not matched:
+                    directory.append({"user_id": int(user_id or 0), "username": uname, "note": category[:180]})
+                self._mongo_db["ai_support_config"].update_one(
+                    {"_id": "main"}, {"$set": {"supplier_directory": directory[-50:]}}, upsert=True
+                )
+            except Exception:
+                pass
 
     def set_evolved_knowledge(self, items: list[dict], sync_mongo: bool = True) -> None:
         normalized: list[dict[str, str]] = []

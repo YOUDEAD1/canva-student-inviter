@@ -1393,18 +1393,29 @@ class StoreAdapter:
             db = self._get_mongo_db()
             ac = db["ai_customers"].find_one(
                 {"user_id": int(user_id)},
-                {"wallet_proof_at": 1, "bot_user_id": 1, "known_tx_ids": 1, "proof_media_msg_ids": 1, "last_proof_media_at": 1},
+                {
+                    "wallet_proof_at": 1,
+                    "bot_user_id": 1,
+                    "known_tx_ids": 1,
+                    "proof_media_msg_ids": 1,
+                    "last_proof_media_at": 1,
+                    "owner_notes": 1,
+                    "is_supplier": 1,
+                    "full_name": 1,
+                    "username": 1,
+                },
             ) or {}
             linked_uid = int(ac.get("bot_user_id") or user_id)
             ledger = self._get_customer_ledger_summary_sync(db, linked_uid)
             tickets: list[dict[str, Any]] = []
-            for t in db["ai_replacement_tickets"].find({"customer_user_id": _uid_query(user_id)}).sort("_id", -1).limit(4):
+            for t in db["ai_replacement_tickets"].find({"customer_user_id": _uid_query(user_id)}).sort("_id", -1).limit(5):
                 tickets.append(
                     {
                         "ticket_id": str(t.get("_id")),
                         "order_id": str(t.get("order_id") or ""),
                         "product_name": str(t.get("product_name") or ""),
                         "status": str(t.get("status") or ""),
+                        "refunded_amount_usd": t.get("refunded_amount_usd"),
                         "proofs_forwarded_count": int(t.get("proofs_forwarded_count") or 0),
                         "updated_at": str(t.get("updated_at") or ""),
                     }
@@ -1412,6 +1423,10 @@ class StoreAdapter:
             proof_ids = list(ac.get("proof_media_msg_ids") or [])
             return {
                 "bot_user_id": linked_uid,
+                "known_name": str(ac.get("full_name") or ""),
+                "known_username": str(ac.get("username") or ""),
+                "is_supplier": bool(ac.get("is_supplier")),
+                "owner_notes": list(ac.get("owner_notes") or [])[-8:],
                 "wallet_proof_uploaded_at": str(ac.get("wallet_proof_at") or ""),
                 "proof_photos_count": len(proof_ids),
                 "last_proof_media_at": str(ac.get("last_proof_media_at") or ""),
@@ -1822,12 +1837,128 @@ class StoreAdapter:
         except Exception:
             return []
 
+    @staticmethod
+    def _resolve_order_paid_price_sync(db: Any, order_id: str, ext_order_id: str = "") -> dict[str, float]:
+        """Resolve the exact amount paid by the customer (NEVER wholesale supplier cost)."""
+        oid = (order_id or "").strip()
+        eoid = (ext_order_id or "").strip()
+        q_list: list[dict[str, Any]] = []
+        if oid:
+            q_list.append({"order_id": oid})
+            if ObjectId.is_valid(oid):
+                q_list.append({"_id": ObjectId(oid)})
+        if eoid:
+            q_list.append({"ext_order_id": eoid})
+        if not q_list:
+            return {"paid_usd": 0.0, "cost_usd": 0.0}
+
+        for cname in ("ext_orders", "orders", "shop_orders", "api_orders"):
+            od = db[cname].find_one({"$or": q_list})
+            if not od:
+                continue
+            cost_val = 0.0
+            for cf in ("cost_total", "cost_price", "base_price"):
+                if od.get(cf) is not None:
+                    try:
+                        cost_val = max(0.0, float(od[cf]))
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            for pf in ("price", "sell_price", "total_price", "amount_usd", "total", "paid_amount"):
+                if od.get(pf) is not None:
+                    try:
+                        pv = float(od[pf])
+                        if pv > 0:
+                            return {"paid_usd": round(pv, 2), "cost_usd": round(cost_val, 4)}
+                    except (TypeError, ValueError):
+                        pass
+            qty = 1
+            try:
+                qty = max(1, int(od.get("quantity") or 1))
+            except (TypeError, ValueError):
+                qty = 1
+            # Fallback to product catalog sell_price if order doc omitted explicit price
+            if od.get("ext_product_id"):
+                ep_q: list[dict[str, Any]] = [{"ext_id": str(od["ext_product_id"])}]
+                if ObjectId.is_valid(str(od["ext_product_id"])):
+                    ep_q.append({"_id": ObjectId(str(od["ext_product_id"]))})
+                ep = db["ext_products"].find_one({"$or": ep_q}, {"sell_price": 1}) or {}
+                if ep.get("sell_price"):
+                    try:
+                        return {"paid_usd": round(float(ep["sell_price"]) * qty, 2), "cost_usd": round(cost_val, 4)}
+                    except (TypeError, ValueError):
+                        pass
+            if od.get("product_id"):
+                pr = db["products"].find_one({"id": str(od["product_id"])}, {"price": 1, "sell_price": 1}) or {}
+                for kf in ("sell_price", "price"):
+                    if pr.get(kf):
+                        try:
+                            return {"paid_usd": round(float(pr[kf]) * qty, 2), "cost_usd": round(cost_val, 4)}
+                        except (TypeError, ValueError):
+                            pass
+        return {"paid_usd": 0.0, "cost_usd": 0.0}
+
+    async def get_supplier_memory_context(self, supplier_user_id: int, supplier_username: str = "") -> dict[str, Any]:
+        if self._mode != "mongodb":
+            return {}
+        return await asyncio.to_thread(
+            self._get_supplier_memory_sync, int(supplier_user_id), supplier_username.strip().lstrip("@").lower()
+        )
+
+    def _get_supplier_memory_sync(self, supplier_user_id: int, supplier_username: str) -> dict[str, Any]:
+        try:
+            db = self._get_mongo_db()
+            or_q: list[dict[str, Any]] = [{"user_id": _uid_query(supplier_user_id)}]
+            if supplier_username:
+                or_q.append({"username": {"$regex": f"^{re.escape(supplier_username)}$", "$options": "i"}})
+            ac = db["ai_customers"].find_one({"$or": or_q}, {"owner_notes": 1, "supplier_category": 1, "full_name": 1, "username": 1}) or {}
+            cfg = db["ai_support_config"].find_one({"_id": "main"}, {"supplier_directory": 1}) or {}
+            dir_entry = None
+            for item in cfg.get("supplier_directory") or []:
+                if not isinstance(item, dict):
+                    continue
+                if (supplier_user_id and int(item.get("user_id") or 0) == supplier_user_id) or (
+                    supplier_username and str(item.get("username") or "").lstrip("@").lower() == supplier_username
+                ):
+                    dir_entry = item
+                    break
+            recent_closed: list[dict[str, Any]] = []
+            tk_q: list[dict[str, Any]] = []
+            if supplier_user_id:
+                tk_q.append({"supplier_user_id": _uid_query(supplier_user_id)})
+            if supplier_username:
+                tk_q.append({"supplier_username": supplier_username})
+            if tk_q:
+                for doc in db["ai_replacement_tickets"].find(
+                    {"$or": tk_q, "status": {"$in": ["delivered_to_customer", "refunded_to_customer", "escalated"]}}
+                ).sort("_id", -1).limit(5):
+                    recent_closed.append(
+                        {
+                            "ticket_id": str(doc.get("_id")),
+                            "order_id": str(doc.get("order_id") or ""),
+                            "product_name": str(doc.get("product_name") or ""),
+                            "status": str(doc.get("status") or ""),
+                            "refunded_amount_usd": doc.get("refunded_amount_usd"),
+                            "updated_at": str(doc.get("updated_at") or ""),
+                        }
+                    )
+            return {
+                "supplier_name": str(ac.get("full_name") or ""),
+                "supplier_username": str(ac.get("username") or supplier_username),
+                "supplier_category": str((dir_entry or {}).get("note") or ac.get("supplier_category") or ""),
+                "owner_notes": list(ac.get("owner_notes") or [])[-8:],
+                "recent_handled_tickets": recent_closed,
+            }
+        except Exception:
+            return {}
+
     async def complete_supplier_replacement(
         self,
         ticket_id: str,
         supplier_user_id: int,
         replacement_payload: str,
         customer_message: str = "",
+        resolution_type: str = "replacement",
     ) -> dict[str, Any]:
         if self._mode != "mongodb":
             return {"ok": False, "error": "قاعدة البيانات غير متصلة."}
@@ -1837,6 +1968,7 @@ class StoreAdapter:
             int(supplier_user_id),
             replacement_payload.strip(),
             customer_message.strip(),
+            (resolution_type or "replacement").strip().lower(),
         )
 
     def _complete_supplier_replacement_sync(
@@ -1845,17 +1977,116 @@ class StoreAdapter:
         supplier_user_id: int,
         replacement_payload: str,
         customer_message: str,
+        resolution_type: str = "replacement",
     ) -> dict[str, Any]:
         try:
             db = self._get_mongo_db()
             if not replacement_payload:
                 return {"ok": False, "error": "نص التعويض فارغ."}
+            t_peek = db["ai_replacement_tickets"].find_one({"_id": ticket_id, "status": "awaiting_supplier"})
+            if not t_peek:
+                return {"ok": False, "error": f"التذكرة `{ticket_id}` غير موجودة أو تم تسليمها مسبقاً."}
+
+            low_pay = replacement_payload.lower()
+            looks_like_item = bool(
+                re.search(r"https?://|\||[a-z0-9._%+-]+@[a-z0-9.-]+|\bsk-[a-z0-9]{10,}", low_pay)
+            )
+            is_refund = resolution_type == "refund" or (
+                not looks_like_item
+                and bool(re.search(r"\brefund(?:ed)?\b|مسترد|استرجاع|استرداد|تم\s*استرداد", low_pay))
+            )
             now_iso = datetime.now(timezone.utc).isoformat()
+            c_uid = int(t_peek["customer_user_id"])
+            order_id = str(t_peek.get("order_id") or "")
+
+            if is_refund:
+                price_info = self._resolve_order_paid_price_sync(db, order_id, str(t_peek.get("ext_order_id") or ""))
+                paid_usd = round(float(price_info.get("paid_usd") or 0.0), 2)
+                if paid_usd <= 0:
+                    return {
+                        "ok": False,
+                        "needs_escalate": True,
+                        "error": f"تعذر تحديد سعر الشراء المدفوع من العميل للطلب `{order_id}` للاسترداد التلقائي؛ لا تستخدم سعر المزود وحوّل الحالة للأدمن.",
+                    }
+                u_doc = db["users"].find_one({"user_id": _uid_query(c_uid)}, {"user_id": 1, "balance": 1})
+                if not u_doc:
+                    return {
+                        "ok": False,
+                        "needs_escalate": True,
+                        "error": f"تعذر العثور على حساب العميل `{c_uid}` في البوت لإضافة مبلغ الاسترداد (${paid_usd:.2f}).",
+                    }
+                existing_log = db["balance_logs"].find_one(
+                    {
+                        "user_id": _uid_query(c_uid),
+                        "type": {"$in": ["compensation", "deposit"]},
+                        "note": {"$regex": re.escape(order_id), "$options": "i"},
+                    }
+                )
+                if existing_log:
+                    return {
+                        "ok": False,
+                        "already_refunded": True,
+                        "error": f"تم تعويض هذا الطلب `{order_id}` مسبقاً في سجل الرصيد.",
+                    }
+                t_before = db["ai_replacement_tickets"].find_one_and_update(
+                    {"_id": ticket_id, "status": "awaiting_supplier"},
+                    {
+                        "$set": {
+                            "status": "refunded_to_customer",
+                            "resolution_type": "refund",
+                            "refunded_amount_usd": paid_usd,
+                            "supplier_cost_note": replacement_payload[:250],
+                            "supplier_reply": replacement_payload[:1000],
+                            "supplier_user_id_actual": int(supplier_user_id),
+                            "refund_credited_at": now_iso,
+                            "updated_at": now_iso,
+                        }
+                    },
+                    return_document=ReturnDocument.AFTER,
+                )
+                if not t_before:
+                    return {"ok": False, "error": f"التذكرة `{ticket_id}` تمت معالجتها مسبقاً."}
+                u_after = db["users"].find_one_and_update(
+                    {"user_id": _uid_query(c_uid)},
+                    {"$inc": {"balance": paid_usd}},
+                    return_document=ReturnDocument.AFTER,
+                ) or {}
+                new_bal = round(float(u_after.get("balance") or paid_usd), 2)
+                db["balance_logs"].insert_one(
+                    {
+                        "user_id": int(c_uid),
+                        "type": "compensation",
+                        "amount": paid_usd,
+                        "old_balance": round(new_bal - paid_usd, 2),
+                        "new_balance": new_bal,
+                        "balance_source": "ai_support_supplier_refund",
+                        "note": f"Auto-refund for {order_id} (Ticket {ticket_id})",
+                        "by_admin": "AI_SUPPORT_REFUND",
+                        "date": datetime.now(timezone.utc),
+                    }
+                )
+                return {
+                    "ok": True,
+                    "resolution_type": "refund",
+                    "refund_credited": True,
+                    "needs_bot_notify": True,
+                    "ticket_id": ticket_id,
+                    "order_id": order_id,
+                    "product_name": str(t_before.get("product_name") or ""),
+                    "customer_user_id": c_uid,
+                    "customer_username": str(t_before.get("customer_username") or ""),
+                    "customer_lang": str(t_before.get("customer_lang") or "Arabic"),
+                    "refund_amount_usd": paid_usd,
+                    "new_balance": new_bal,
+                    "customer_message": customer_message,
+                }
+
             t_before = db["ai_replacement_tickets"].find_one_and_update(
                 {"_id": ticket_id, "status": "awaiting_supplier"},
                 {
                     "$set": {
                         "status": "delivered_to_customer",
+                        "resolution_type": "replacement",
                         "replacement_payload": replacement_payload[:1000],
                         "supplier_reply": replacement_payload[:1000],
                         "supplier_user_id_actual": int(supplier_user_id),
@@ -1868,8 +2099,9 @@ class StoreAdapter:
                 return {"ok": False, "error": f"التذكرة `{ticket_id}` غير موجودة أو تم تسليمها مسبقاً."}
             return {
                 "ok": True,
+                "resolution_type": "replacement",
                 "ticket_id": ticket_id,
-                "order_id": str(t_before.get("order_id") or ""),
+                "order_id": order_id,
                 "product_name": str(t_before.get("product_name") or ""),
                 "customer_user_id": int(t_before["customer_user_id"]),
                 "customer_username": str(t_before.get("customer_username") or ""),

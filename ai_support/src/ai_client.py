@@ -125,6 +125,7 @@ _DEFAULT_CONFIDENTIAL_TERMS = (
     "modymatar",
     "yakuzac4shoficial",
     "prodsellersupport",
+    "sunny_void_owner",
     "prodseller",
     "insightxpro",
 )
@@ -526,7 +527,9 @@ class AIClient:
             "2. إذا سأل العميل عن طلبه، أو متى اشترى الحساب، أو طلب تعويضاً أو شرحاً لطريقة الدخول، استخدم `lookup_order`: **إذا ظهر `verified: false` (أي أن الطلب مسجل بحساب تليجرام آخر)، اطلب من العميل إرسال الإيميل الخاص بالطلب للتحقق أولاً ثم مرّره في `lookup_order(query=..., verification_email=...)` ولا تكشف أي بيانات قبل التحقق.** وعند التحقق (`verified: true`): قارن وقت أول رسالة شكوى (`complaint_time_iso`) مع وقت انتهاء الضمان (`warranty_expires_at` / `warranty_expired_at_complaint`). **إذا طلب العميل شرحاً لصيغة الحساب المُسلّم (أو كان من 3 أجزاء مفصولة بـ `:` أو `|` كما في `format_hint`)، اشرح له بوضوح أن الجزء الأول هو الإيميل، والجزء الثاني هو الباسورد، والجزء الثالث هو موقع/رابط استخراج كود الـ OTP.** وإذا أرسل العميل صورة فيها خطأ من طرفه (مثل كتابة إيميل خاطئ مثل `@yahoo.com` بدلاً من `delivered_email`)، نبّهه فوراً وأرسل له الإيميل الصحيح وكلمة السر من `delivered_credentials` ليعدّله ويجرّب مرة أخرى.\n"
             "2.1 **التعويض التلقائي المتكامل عبر المورّد (`request_supplier_replacement` / `complete_supplier_replacement`)**:\n"
             "   - **عند العميل**: إذا كان الطلب موثّقاً (`verified: true`) والضمان لا يزال سارياً (أو استلم كمية/فئة أقل مثل 100$ بدل 500$) وطلب العميل تعويضاً/استبدالاً: إذا كانت مشكلة حساب/رصيد/خطأ دخول ولم يرسل العميل صورة/لقطة شاشة للدليل بعد (`proof_photos_count == 0` ولم يرفق صورة في هذه الرسالة)، اطلبي منه إرسال صورة المشكلة أولاً ما لم يوضّح عدم القدرة؛ وفور وجود الصورة أو الدليل، استدعِ `request_supplier_replacement(order_id, issue_summary)` فوراً! تقوم الأداة تلقائياً بجلب وإرفاق صور دليل العميل وإرسالها مع تفاصيل الطلب مباشرة للمورّد دون كشف هوية العميل، وتفتح تذكرة متابعة — ثم أخبري العميل بلطف أن طلبه مع الأدلة رُفع للمزود وسيصله البديل هنا فور وصوله.\n"
-            "   - **عند المورّد (`[تذاكر التعويض المنتظِرة رد هذا المزوّد الآن]`)**: إذا راسلك المورّد نفسه بكود/حساب بديل أو حل لإحدى التذاكر المفتوحة، استدعِ فوراً `complete_supplier_replacement(ticket_id, replacement_payload, customer_message)` لتسليم البديل تلقائياً للعميل بلغته (وبدون أي ذكر لاسم المورّد أو المتجر الخارجي) وإشعار الأدمن! وإذا رفض المورّد التعويض فاستدعِ `escalate_supplier_ticket`.\n"
+            "   - **عند المورّد (`[تذاكر التعويض المنتظِرة رد هذا المزوّد الآن]`)**:\n"
+            "     • إذا أرسل المزوّد **كوداً / رابطاً / حساباً بديلاً** لإحدى التذاكر المفتوحة، استدعِ فوراً `complete_supplier_replacement(ticket_id, replacement_payload, customer_message, resolution_type='replacement')` لتسليمه تلقائياً للعميل بلغته دون أي ذكر للمزود.\n"
+            "     • **هام جداً عند استرداد المبلغ من المزوّد (`Refunded` / صورة لوحة فيها `$0.30` إلخ)**: المبلغ الظاهر عند المزوّد هو **سعر الجملة الخاص بالمتجر وممنوع تماماً ذكره للعميل أو استخدامه!** وممنوع إخبار العميل بحدوث استرداد بدون استدعاء الأداة! استدعِ فوراً `complete_supplier_replacement(ticket_id=..., replacement_payload='Refunded', resolution_type='refund')` — الأداة تحسب تلقائياً **السعر الفعلي الذي دفعه العميل** وتضيفه مباشرة إلى رصيده في البوت وترسل إشعار البوت للعميل والأدمن معاً! وإذا رفض المزوّد فاستدعِ `escalate_supplier_ticket`.\n"
             "3. **مشاكل الدفع والإيداع بالخطوات الكاملة + منع التكرار والنسيان**:\n"
             "   - أولاً راجعي `[سجل العميل المالي الدائم في البوت]`؛ إذا كان للعميل TXID مُضاف مسبقاً أو إضافة رصيد من الأدمن تطابق شكواه، أخبريه فوراً بالتفاصيل الكاملة (المبلغ المضاف + التاريخ + أنه وصل عبر الأدمن/البوت + رصيده الحالي) **ولا تضيفي مرة ثانية!**\n"
             "   - إذا قال العميل إنه حوّل ولم يُقبل الدفع ولم يرسل إثباتاته بعد، اتبعي هذه الخطوات بالترتيب:\n"
@@ -633,17 +636,29 @@ class AIClient:
             obj = json.loads(m_json.group(0))
         except Exception:
             return None
-        lesson_txt = redact_customer_reply(
-            str(obj.get("lesson") or "").strip(),
-            confidential_terms=confidential_terms,
-            is_supplier=False,
+        raw_lesson = str(obj.get("lesson") or "").strip()
+        is_internal = _is_supplier_rule_text(raw_lesson, confidential_terms) or any(
+            w in raw_lesson for w in ("المورّد", "المورد", "المزوّد", "المزود", "سعر الجملة", "مخزون المتجر")
         )
-        if len(lesson_txt) < 12 or "المورّد" in lesson_txt:
+        lesson_txt = (
+            raw_lesson[:380]
+            if is_internal
+            else redact_customer_reply(
+                raw_lesson,
+                confidential_terms=confidential_terms,
+                is_supplier=False,
+            )
+        )
+        if len(lesson_txt) < 12:
             return None
         cat = str(obj.get("category") or "policy_lesson").strip()
         if cat not in {"ai_updates", "product_fact", "policy_lesson", "technical_fix"}:
             cat = "policy_lesson"
-        return {"category": cat, "lesson": lesson_txt}
+        return {
+            "category": cat,
+            "scope": "admin_only" if is_internal else "public",
+            "lesson": lesson_txt,
+        }
 
     async def generate_reply(
         self,
@@ -773,6 +788,17 @@ class AIClient:
                 pass
         if is_supplier and customer_user_id is not None:
             try:
+                sup_mem_fn = getattr(self._store_adapter, "get_supplier_memory_context", None)
+                if callable(sup_mem_fn):
+                    sup_mem = await asyncio.wait_for(sup_mem_fn(customer_user_id, customer_username), timeout=3.5)
+                    if isinstance(sup_mem, dict) and sup_mem:
+                        system_prompt += (
+                            "\n\n[سجل وملاحظات المالك لهذا المزوّد — هذا الحساب مزوّد معروف وليس عميلاً عادياً]:\n"
+                            + json.dumps(sup_mem, ensure_ascii=False)
+                        )
+            except Exception:
+                pass
+            try:
                 sup_t_fn = getattr(self._store_adapter, "get_open_replacement_tickets_for_supplier", None)
                 if callable(sup_t_fn):
                     open_t = await asyncio.wait_for(sup_t_fn(customer_user_id, customer_username), timeout=3.5)
@@ -780,7 +806,8 @@ class AIClient:
                         system_prompt += (
                             "\n\n[تذاكر التعويض المنتظِرة رد هذا المزوّد الآن — ai_replacement_tickets]:\n"
                             + json.dumps(open_t, ensure_ascii=False)
-                            + "\nعندما يرسل هذا المزوّد كود/حساب التعويض، استدعِ فوراً `complete_supplier_replacement`!"
+                            + "\nعندما يرسل هذا المزوّد كود/حساب التعويض، استدعِ فوراً `complete_supplier_replacement(..., resolution_type='replacement')`. "
+                            "وإذا رد بأنه استرد/رجع المبلغ (`Refunded`)، استدعِ فوراً `complete_supplier_replacement(..., resolution_type='refund')` لإضافة سعر الشراء الفعلي لحساب العميل!"
                         )
             except Exception:
                 pass
@@ -964,11 +991,12 @@ class AIClient:
             order_id = str(args.get("order_id") or "").strip()
             issue = str(args.get("issue_summary") or "Account/key issue within warranty").strip()
             include_proofs = bool(args.get("include_customer_proofs", True))
+            short_lang = "English" if "english" in target_lang.lower() else ("Russian" if "russian" in target_lang.lower() else (target_lang if len(target_lang) <= 24 else "Arabic"))
             res = await self._store_adapter.request_supplier_replacement(
                 order_id=order_id,
                 customer_user_id=customer_user_id,
                 issue_summary=issue,
-                customer_lang=target_lang,
+                customer_lang=short_lang,
             )
             if res.get("needs_escalate"):
                 self._force_escalate = True
@@ -1016,42 +1044,90 @@ class AIClient:
             ticket_id = str(args.get("ticket_id") or "").strip()
             payload_txt = str(args.get("replacement_payload") or "").strip()
             cust_msg = str(args.get("customer_message") or "").strip()
+            res_type = str(args.get("resolution_type") or "replacement").strip().lower()
             res = await self._store_adapter.complete_supplier_replacement(
                 ticket_id=ticket_id,
                 supplier_user_id=int(customer_user_id or 0),
                 replacement_payload=payload_txt,
                 customer_message=cust_msg,
+                resolution_type=res_type,
             )
-            if res.get("ok") and self._send_peer_cb is not None:
+            if res.get("needs_escalate"):
+                self._force_escalate = True
+            if res.get("ok"):
                 c_uid = int(res["customer_user_id"])
                 c_uname = str(res.get("customer_username") or "")
-                raw_msg = cust_msg or (
-                    f"✅ تم استبدال وتجهيز طلبك ({res.get('order_id')} - {res.get('product_name')}):\n\n"
-                    f"{payload_txt}\n\n"
-                    "نتمنى لك تجربة موفقة!"
-                )
-                if payload_txt not in raw_msg:
-                    raw_msg = f"{raw_msg}\n\n{payload_txt}"
-                safe_cust_msg = redact_customer_reply(
-                    raw_msg,
-                    extra_secrets=self._api_keys,
-                    confidential_terms=confidential_terms,
-                    is_supplier=False,
-                    allowed_username=c_uname,
-                )
-                delivered = await self._send_peer_cb(
-                    target_uid=c_uid,
-                    username=c_uname,
-                    text=safe_cust_msg,
-                    record_as_ai=True,
-                    admin_notice=(
-                        f"✅ <b>تم استلام التعويض من المزود وإرساله للعميل تلقائياً</b>\n"
-                        f"🎫 التذكرة: <code>{ticket_id}</code>\n"
-                        f"🧾 الطلب: <code>{res.get('order_id')}</code>\n"
-                        f"👤 العميل: <code>{c_uid}</code>"
-                    ),
-                )
-                res["delivered_to_customer_now"] = delivered
+                c_lang = str(res.get("customer_lang") or "Arabic").lower()
+                if res.get("resolution_type") == "refund" and res.get("refund_credited"):
+                    paid_amt = float(res.get("refund_amount_usd") or 0.0)
+                    new_bal = float(res.get("new_balance") or 0.0)
+                    if res.get("needs_bot_notify") and self._bot_notify_cb is not None:
+                        try:
+                            await self._bot_notify_cb(
+                                target_uid=c_uid,
+                                amount_usd=paid_amt,
+                                tx_id=str(res.get("order_id") or ticket_id),
+                                method_label=str(res.get("product_name") or "Order Refund"),
+                                new_balance=new_bal,
+                                notice_kind="refund",
+                            )
+                        except Exception:
+                            pass
+                    if "english" in c_lang or c_lang.startswith("en") or "latin" in c_lang:
+                        refund_dm = (
+                            f"✅ A refund of **${paid_amt:.2f}** for your order ({res.get('order_id')} — {res.get('product_name')}) "
+                            f"has been credited to your bot wallet balance.\n\n"
+                            f"💼 Your new balance is: **${new_bal:.2f}**"
+                        )
+                    else:
+                        refund_dm = (
+                            f"✅ تم إرجاع مبلغ الطلب (**${paid_amt:.2f}**) لطلبك ({res.get('order_id')} — {res.get('product_name')}) "
+                            f"وإضافته فعلياً إلى رصيدك في البوت.\n\n"
+                            f"💼 رصيدك الحالي الآن: **${new_bal:.2f}**"
+                        )
+                    if self._send_peer_cb is not None:
+                        cb_ret = await self._send_peer_cb(
+                            target_uid=c_uid,
+                            username=c_uname,
+                            text=refund_dm,
+                            record_as_ai=True,
+                            admin_notice=(
+                                f"🔄 <b>تم تعويض العميل تلقائياً (سعر الشراء الفعلي بعد موافقة المزود)</b>\n"
+                                f"🎫 التذكرة: <code>{ticket_id}</code>\n"
+                                f"🧾 الطلب: <code>{res.get('order_id')}</code>\n"
+                                f"👤 العميل: <code>{c_uid}</code>\n"
+                                f"💰 المُضاف للعميل: <b>+${paid_amt:.2f}</b> | الرصيد: <b>${new_bal:.2f}</b>"
+                            ),
+                        )
+                        res["delivered_to_customer_now"] = bool(cb_ret.get("ok")) if isinstance(cb_ret, dict) else bool(cb_ret)
+                elif self._send_peer_cb is not None:
+                    raw_msg = cust_msg or (
+                        f"✅ تم استبدال وتجهيز طلبك ({res.get('order_id')} - {res.get('product_name')}):\n\n"
+                        f"{payload_txt}\n\n"
+                        "نتمنى لك تجربة موفقة!"
+                    )
+                    if payload_txt not in raw_msg:
+                        raw_msg = f"{raw_msg}\n\n{payload_txt}"
+                    safe_cust_msg = redact_customer_reply(
+                        raw_msg,
+                        extra_secrets=self._api_keys,
+                        confidential_terms=confidential_terms,
+                        is_supplier=False,
+                        allowed_username=c_uname,
+                    )
+                    cb_ret = await self._send_peer_cb(
+                        target_uid=c_uid,
+                        username=c_uname,
+                        text=safe_cust_msg,
+                        record_as_ai=True,
+                        admin_notice=(
+                            f"✅ <b>تم استلام التعويض من المزود وإرساله للعميل تلقائياً</b>\n"
+                            f"🎫 التذكرة: <code>{ticket_id}</code>\n"
+                            f"🧾 الطلب: <code>{res.get('order_id')}</code>\n"
+                            f"👤 العميل: <code>{c_uid}</code>"
+                        ),
+                    )
+                    res["delivered_to_customer_now"] = bool(cb_ret.get("ok")) if isinstance(cb_ret, dict) else bool(cb_ret)
             return json.dumps(res, ensure_ascii=False)
         if name == "escalate_supplier_ticket":
             if not is_supplier:
@@ -1337,13 +1413,14 @@ class AIClient:
                         "type": "function",
                         "function": {
                             "name": "complete_supplier_replacement",
-                            "description": "إغلاق تذكرة تعويض مفتوحة وتسليم الكود/الحساب البديل للعميل المنتظر تلقائياً بلغته.",
+                            "description": "إغلاق تذكرة تعويض مفتوحة وتسليم الكود البديل للعميل، أو إرجاع سعر شرائه الفعلي إلى رصيده في البوت عند استرداد المزوّد (resolution_type='refund').",
                             "parameters": {
                                 "type": "object",
                                 "properties": {
                                     "ticket_id": {"type": "string"},
                                     "replacement_payload": {"type": "string"},
                                     "customer_message": {"type": "string"},
+                                    "resolution_type": {"type": "string", "description": "'replacement' أو 'refund'"},
                                 },
                                 "required": ["ticket_id", "replacement_payload"],
                             },
@@ -1696,13 +1773,14 @@ class AIClient:
                         [
                             {
                                 "name": "complete_supplier_replacement",
-                                "description": "إغلاق تذكرة تعويض مفتوحة وتسليم البديل تلقائياً للعميل المنتظر بلغته.",
+                                "description": "إغلاق تذكرة تعويض مفتوحة وتسليم البديل، أو إضافة سعر الشراء الفعلي للعميل عند استرداد المزود (resolution_type='refund').",
                                 "parameters": {
                                     "type": "OBJECT",
                                     "properties": {
                                         "ticket_id": {"type": "STRING"},
                                         "replacement_payload": {"type": "STRING"},
                                         "customer_message": {"type": "STRING"},
+                                        "resolution_type": {"type": "STRING"},
                                     },
                                     "required": ["ticket_id", "replacement_payload"],
                                 },

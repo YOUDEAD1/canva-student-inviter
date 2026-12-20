@@ -51,15 +51,34 @@ class MongoWorkerRunner:
         tx_id: str,
         method_label: str,
         new_balance: float,
+        notice_kind: str = "deposit",
     ) -> None:
-        """Send Store Bot user receipt & Admin alert when fallback credit executes outside bot.py."""
+        """Send Store Bot user receipt & Admin alert when credit/refund executes outside bot.py."""
         url = f"https://api.telegram.org/bot{self._config.tg_bot_token}/sendMessage"
+        is_refund = str(notice_kind).lower() == "refund"
         try:
             u_doc = await asyncio.to_thread(
-                lambda: self._db["users"].find_one({"user_id": int(target_uid)}, {"lang": 1, "username": 1}) or {}
+                lambda: self._db["users"].find_one({"user_id": int(target_uid)}, {"lang": 1, "ui_lang": 1, "username": 1}) or {}
             )
-            u_lang = str(u_doc.get("lang") or "ar").lower()
-            if u_lang == "en":
+            u_lang = str(u_doc.get("ui_lang") or u_doc.get("lang") or "ar").lower()
+            if is_refund:
+                if u_lang == "en":
+                    user_msg = (
+                        f"🔄 <b>Order Refund Credited to Your Balance</b>\n\n"
+                        f"💵 Amount Credited: <b>+${amount_usd:.2f}</b>\n"
+                        f"🧾 Order: <code>{html.escape(tx_id[:64])}</code>\n"
+                        f"📦 Item: {html.escape(method_label)}\n"
+                        f"💼 New Balance: <b>${new_balance:.2f}</b>"
+                    )
+                else:
+                    user_msg = (
+                        f"🔄 <b>تم إرجاع ثمن الطلب إلى رصيدك تلقائياً</b>\n\n"
+                        f"💵 المبلغ المُضاف: <b>+${amount_usd:.2f}</b>\n"
+                        f"🧾 رقم الطلب: <code>{html.escape(tx_id[:64])}</code>\n"
+                        f"📦 التفاصيل: {html.escape(method_label)}\n"
+                        f"💼 رصيدك الحالي: <b>${new_balance:.2f}</b>"
+                    )
+            elif u_lang == "en":
                 user_msg = (
                     f"✅ <b>Deposit Confirmed!</b>\n\n"
                     f"💰 Added: <b>+${amount_usd:.2f}</b>\n"
@@ -77,14 +96,24 @@ class MongoWorkerRunner:
         except Exception as exc:
             logger.warning("Failed customer bot credit notice for %s: %s", target_uid, exc)
 
-        adm_msg = (
-            f"✅ <b>تمت إضافة الرصيد عبر الدعم الذكي (من البوت)</b>\n\n"
-            f"👤 العميل: <code>{int(target_uid)}</code>\n"
-            f"💰 المبلغ المضاف: <b>+${amount_usd:.2f}</b>\n"
-            f"💼 الرصيد الجديد: <b>${new_balance:.2f}</b>\n"
-            f"💳 الطريقة: {html.escape(method_label)}\n"
-            f"🆔 TX: <code>{html.escape(tx_id[:70])}</code>"
-        )
+        if is_refund:
+            adm_msg = (
+                f"🔄 <b>تم تعويض العميل بسعر شرائه الفعلي (بعد استرداد المزود)</b>\n\n"
+                f"👤 العميل: <code>{int(target_uid)}</code>\n"
+                f"💰 المبلغ المُرجع للعميل: <b>+${amount_usd:.2f}</b>\n"
+                f"💼 الرصيد الجديد: <b>${new_balance:.2f}</b>\n"
+                f"🧾 الطلب: <code>{html.escape(tx_id[:70])}</code>\n"
+                f"📦 المنتج: {html.escape(method_label)}"
+            )
+        else:
+            adm_msg = (
+                f"✅ <b>تمت إضافة الرصيد عبر الدعم الذكي (من البوت)</b>\n\n"
+                f"👤 العميل: <code>{int(target_uid)}</code>\n"
+                f"💰 المبلغ المضاف: <b>+${amount_usd:.2f}</b>\n"
+                f"💼 الرصيد الجديد: <b>${new_balance:.2f}</b>\n"
+                f"💳 الطريقة: {html.escape(method_label)}\n"
+                f"🆔 TX: <code>{html.escape(tx_id[:70])}</code>"
+            )
         admin_ids = await asyncio.to_thread(self._get_all_admin_ids)
         for admin_id in admin_ids:
             try:
@@ -219,8 +248,17 @@ class MongoWorkerRunner:
             import re as _re
             from urllib.parse import urlparse as _urlparse
 
-            terms: list[str] = []
-            handles: set[str] = {"modymatar", "yakuzac4shoficial", "prodsellersupport"}
+            terms: list[str] = ["sunny_void_owner"]
+            handles: set[str] = {"modymatar", "yakuzac4shoficial", "prodsellersupport", "sunny_void_owner"}
+            sup_ids: list[int] = [int(x) for x in (cfg.get("supplier_user_ids") or []) if str(x).lstrip("-").isdigit()]
+            for item in cfg.get("supplier_directory") or []:
+                if isinstance(item, dict):
+                    uh = str(item.get("username") or "").strip().lstrip("@").lower()
+                    if uh:
+                        handles.add(uh)
+                        terms.append(uh)
+                    if item.get("user_id") and str(item["user_id"]).lstrip("-").isdigit():
+                        sup_ids.append(int(item["user_id"]))
             for st in self._db["ext_stores"].find({}, {"name": 1, "base_url": 1, "support_username": 1}):
                 nm = str(st.get("name") or "").strip().lstrip("@")
                 if nm:
@@ -235,19 +273,28 @@ class MongoWorkerRunner:
                 if host:
                     terms.append(host)
                     terms.append(host.split(".")[0])
-            for tk in self._db["ai_replacement_tickets"].find({"status": "awaiting_supplier"}, {"supplier_username": 1, "supplier_user_id": 1}):
+            for tk in self._db["ai_replacement_tickets"].find({}, {"supplier_username": 1, "supplier_user_id": 1}).limit(80):
                 if tk.get("supplier_username"):
-                    handles.add(str(tk["supplier_username"]).strip().lstrip("@").lower())
-            for r in rules_list:
+                    su_l = str(tk["supplier_username"]).strip().lstrip("@").lower()
+                    handles.add(su_l)
+                    terms.append(su_l)
+                if tk.get("supplier_user_id") and str(tk["supplier_user_id"]).lstrip("-").isdigit():
+                    sup_ids.append(int(tk["supplier_user_id"]))
+            for sc in self._db["ai_customers"].find({"is_supplier": True}, {"user_id": 1, "username": 1}):
+                if sc.get("user_id"):
+                    sup_ids.append(int(sc["user_id"]))
+                if sc.get("username"):
+                    su_l = str(sc["username"]).strip().lstrip("@").lower()
+                    handles.add(su_l)
+                    terms.append(su_l)
+            ek_lessons = [str(it.get("lesson") or "") for it in (cfg.get("evolved_knowledge") or []) if isinstance(it, dict)]
+            for r in [*rules_list, *ek_lessons]:
                 for m in _re.finditer(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_]{4,})", r):
                     h = m.group(1)
                     terms.append(h)
-                    handles.add(h.lower())
+                    if h.lower() not in {"lara_v2", "larastock", "larastock_bot", "larastockbot"}:
+                        handles.add(h.lower())
             self._storage.set_confidential_terms(terms)
-            sup_ids: list[int] = []
-            for tk in self._db["ai_replacement_tickets"].find({"status": "awaiting_supplier"}, {"supplier_user_id": 1}):
-                if tk.get("supplier_user_id"):
-                    sup_ids.append(int(tk["supplier_user_id"]))
             if handles:
                 rx_list = [{"username": {"$regex": f"^{_re.escape(h)}$", "$options": "i"}} for h in handles]
                 for col in ("ai_customers", "users"):

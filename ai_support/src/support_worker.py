@@ -675,9 +675,21 @@ class SupportWorker:
         if not self._running or event.message is None:
             return
         chat_id = event.chat_id
-        if not isinstance(chat_id, int) or chat_id <= 0 or chat_id == self._self_id:
+        if not isinstance(chat_id, int) or chat_id <= 0:
             return
         msg_id = getattr(event.message, "id", None)
+        if chat_id == self._self_id:
+            if self._ai_sending_chats.get(chat_id, 0) > 0 or self._storage.is_ai_sent_id(chat_id, msg_id):
+                return
+            self_txt = (event.message.message or "").strip()
+            if not self_txt or self_txt.startswith(("✅", "⚠️", "[EPHS]")):
+                return
+            if len(self_txt) >= 6:
+                try:
+                    asyncio.create_task(self._handle_owner_saved_instruction(self_txt))
+                except RuntimeError:
+                    pass
+            return
         if self._ai_sending_chats.get(chat_id, 0) > 0:
             self._storage.record_ai_sent_id(chat_id, msg_id)
             return
@@ -696,6 +708,16 @@ class SupportWorker:
         if existing and not existing.done():
             existing.cancel()
         self._storage.add_message(chat_id, "assistant", text, tg_msg_id=msg_id)
+        is_sup_chat = chat_id in set(self._storage.get_supplier_user_ids())
+        if len(text) >= 6 and text.lower() not in {"ok", "okay", "ty", "hi", "hello", "تمام", "????", "???"}:
+            self._storage.append_contact_owner_note(chat_id, text, is_supplier=True if is_sup_chat else None)
+            if any(kw in text for kw in ("مزود", "مزوّد", "مورد")) and any(kw in text for kw in ("هذا", "تذكر", "سجل", "احفظ")):
+                cust = self._storage.get_customer(chat_id)
+                self._storage.register_known_supplier(
+                    user_id=chat_id,
+                    username=(cust.username if cust else ""),
+                    category=text[:120],
+                )
         recent = self._storage.get_recent_messages(chat_id, 10)
         last_user_idx = -1
         for i in range(len(recent) - 1, -1, -1):
@@ -723,6 +745,47 @@ class SupportWorker:
                     except RuntimeError:
                         pass
 
+    async def _handle_owner_saved_instruction(self, text: str) -> None:
+        """Persist rules/suppliers sent by the owner inside Saved Messages and confirm back."""
+        try:
+            terms = self._storage.get_confidential_terms()
+            for mh in re.finditer(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_]{4,})", text):
+                h = mh.group(1)
+                if h.lower() not in SAFE_PUBLIC_HANDLES and any(k in text for k in ("مزود", "مزوّد", "مورد", "supplier")):
+                    self._storage.register_known_supplier(username=h, category=text[:140])
+            res = await self._ai.distill_evolution_lesson(
+                "تعليمات مباشرة من المالك في الشات",
+                "",
+                text,
+                admin_rules=self._storage.get_admin_ai_rules(),
+                confidential_terms=terms,
+            )
+            saved_summary = text[:260]
+            if res and res.get("lesson"):
+                self._storage.upsert_evolved_lesson(
+                    res["lesson"],
+                    category=res.get("category", "policy_lesson"),
+                    scope=res.get("scope", "public"),
+                    source="owner_saved_chat",
+                )
+                saved_summary = res["lesson"]
+            else:
+                self._storage.upsert_evolved_lesson(
+                    text[:360],
+                    category="policy_lesson",
+                    scope="admin_only" if any(k in text for k in ("مورد", "مزود", "مزوّد", "@")) else "public",
+                    source="owner_saved_chat",
+                )
+            self._storage.add_admin_ai_rule(saved_summary)
+            if self.is_connected and self._self_id:
+                await self.send_manual_reply(
+                    self._self_id,
+                    f"✅ تم حفظ وتثبيت التعليمات في قاعدة البيانات:\n• {saved_summary}",
+                    mark_as_ai=True,
+                )
+        except Exception as exc:
+            logger.warning("Owner saved instruction handling failed: %s", exc)
+
     async def _evolve_from_owner_bg(self, last_user: str, prev_ai: str, owner_reply: str) -> None:
         try:
             res = await self._ai.distill_evolution_lesson(
@@ -736,7 +799,7 @@ class SupportWorker:
                 self._storage.upsert_evolved_lesson(
                     res["lesson"],
                     category=res.get("category", "policy_lesson"),
-                    scope="public",
+                    scope=res.get("scope", "public"),
                     source="owner_correction",
                 )
         except Exception as exc:
@@ -915,7 +978,7 @@ class SupportWorker:
         learned_style = self._storage.get_learned_style()
         admin_rules = self._storage.get_admin_ai_rules()
         confidential_terms = self._storage.get_confidential_terms()
-        evolved_knowledge = self._storage.get_evolved_knowledge(include_admin_only=False)
+        evolved_knowledge = self._storage.get_evolved_knowledge(include_admin_only=True)
         catalog_snapshot = self._storage.get_catalog_snapshot()
         preferred_model = self._storage.get_support_model_pref()
         supplier_ids = set(self._storage.get_supplier_user_ids())
