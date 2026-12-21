@@ -9,8 +9,13 @@ import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
+
+if os.name == "nt":
+    import msvcrt
+else:
+    msvcrt = None  # type: ignore[assignment]
 
 import requests
 from dotenv import load_dotenv
@@ -35,6 +40,26 @@ def _setup_logging(log_file: Path) -> logging.Logger:
             sh.setFormatter(fmt)
             logger.addHandler(sh)
     return logger
+
+
+def _acquire_single_instance_lock(lock_path: Path) -> Optional[Any]:
+    """Prevent multiple local worker processes from racing on Chrome/CDP port 9222."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    if msvcrt is not None:
+        try:
+            fh.seek(0)
+            fh.write(b"1")
+            fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            return None
+    return fh
 
 
 def process_one_job(
@@ -216,6 +241,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     logs_dir = BASE_DIR / os.getenv("CANVA_LOGS_DIR", "logs")
     profile_dir = BASE_DIR / os.getenv("CANVA_PROFILE_DIR", "canva_chrome_profile")
     logger = _setup_logging(logs_dir / "worker.log")
+    lock_fh = _acquire_single_instance_lock(logs_dir / ".worker.lock")
+    if lock_fh is None:
+        logger.info("Another local worker instance is already running; exiting duplicate startup.")
+        return 0
     worker_name = socket.gethostname() or "windows-pc"
 
     logger.info("Worker started (%s) -> polling %s", worker_name, args.render_url)
