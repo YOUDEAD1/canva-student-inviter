@@ -724,6 +724,8 @@ class SupportWorker:
                 return ""
             if getattr(doc, "size", 0) > 512 * 1024:
                 return ""
+            if getattr(msg, "id", None) and self._storage.has_indexed_supplier_file(chat_id, int(msg.id)):
+                return ""
             raw_txt = await msg.download_media(bytes)
             if not isinstance(raw_txt, (bytes, bytearray)):
                 return ""

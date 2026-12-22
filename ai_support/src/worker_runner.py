@@ -161,6 +161,7 @@ class MongoWorkerRunner:
         self._tick_count = 0
         self._emoji_sync = PremiumEmojiSyncManager()
         self._emoji_sync_task: Optional[asyncio.Task[None]] = None
+        self._history_sync_task: Optional[asyncio.Task[None]] = None
 
     async def _notify_bot_credit_fallback(
         self,
@@ -683,7 +684,7 @@ class MongoWorkerRunner:
                             self._write_worker_status, "متصل ويعمل ✅", label, ""
                         )
                         if self._config.auto_sync_history:
-                            await self._worker.sync_account_history(analyze_style=True)
+                            self._launch_history_sync(analyze_style=True, clear_sync_flag=False)
                     except SessionDuplicatedError as exc:
                         await self._invalidate_dead_session(
                             desired_session, str(exc), is_duplicated=True
@@ -724,16 +725,9 @@ class MongoWorkerRunner:
             if should_run_emoji:
                 self._emoji_sync_task = asyncio.create_task(self._run_premium_emoji_sync(force=emoji_req))
 
-        # 4. Handle manual history sync request from LARA STOCK panel
+        # 4. Handle manual history sync request from LARA STOCK panel (non-blocking)
         if cfg.get("sync_requested") and self._worker.is_connected:
-            try:
-                await self._worker.sync_account_history(analyze_style=True)
-            finally:
-                await asyncio.to_thread(
-                    lambda: self._db["ai_support_config"].update_one(
-                        {"_id": "main"}, {"$set": {"sync_requested": False}}
-                    )
-                )
+            self._launch_history_sync(analyze_style=True, clear_sync_flag=True)
 
         # 5. Handle global Telegram search request via shop_db
         search_q = str(cfg.get("search_query") or "").strip()
@@ -842,6 +836,31 @@ class MongoWorkerRunner:
             except Exception:
                 pass
 
+    def _launch_history_sync(self, *, analyze_style: bool = True, clear_sync_flag: bool = False) -> None:
+        if self._history_sync_task is not None and not self._history_sync_task.done():
+            return
+
+        async def _runner() -> None:
+            try:
+                if self._worker.is_connected:
+                    await self._worker.sync_account_history(analyze_style=analyze_style)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Background sync_account_history failed: %s", exc)
+            finally:
+                if clear_sync_flag:
+                    try:
+                        await asyncio.to_thread(
+                            lambda: self._db["ai_support_config"].update_one(
+                                {"_id": "main"}, {"$set": {"sync_requested": False}}
+                            )
+                        )
+                    except Exception:
+                        pass
+
+        self._history_sync_task = asyncio.create_task(_runner())
+
     def request_stop(self) -> None:
         self._running = False
 
@@ -861,6 +880,8 @@ class MongoWorkerRunner:
 
     async def stop(self) -> None:
         self._running = False
+        if self._history_sync_task is not None and not self._history_sync_task.done():
+            self._history_sync_task.cancel()
         if self._emoji_sync_task is not None and not self._emoji_sync_task.done():
             self._emoji_sync_task.cancel()
         await self._worker.stop()

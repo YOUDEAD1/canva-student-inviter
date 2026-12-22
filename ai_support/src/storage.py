@@ -1119,6 +1119,19 @@ class SupportStorage:
             for row in rows
         ]
 
+    def has_indexed_supplier_file(self, chat_id: int, tg_msg_id: int) -> bool:
+        if self._mongo_db is None or not tg_msg_id:
+            return False
+        try:
+            return bool(
+                self._mongo_db["ai_supplier_files"].find_one(
+                    {"chat_id": int(chat_id), "tg_msg_id": int(tg_msg_id)},
+                    {"_id": 1},
+                )
+            )
+        except Exception:
+            return False
+
     def index_supplier_file(
         self,
         chat_id: int,
