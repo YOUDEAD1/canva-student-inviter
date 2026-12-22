@@ -5,7 +5,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from cryptography.fernet import Fernet, InvalidToken
 from pymongo import MongoClient
@@ -37,6 +37,7 @@ class SupportStorage:
         encryption_key: str = "",
         mongo_uri: str = "",
         mongo_db_name: str = "shop_db",
+        mongo_db: Any = None,
     ) -> None:
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,14 +48,62 @@ class SupportStorage:
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
         self._mongo_client: Optional[MongoClient] = (
-            MongoClient(mongo_uri, serverSelectionTimeoutMS=6000) if mongo_uri.strip() else None
-        )
-        self._mongo_db = (
-            self._mongo_client[mongo_db_name.strip() or "shop_db"]
-            if self._mongo_client is not None
+            MongoClient(mongo_uri, serverSelectionTimeoutMS=6000)
+            if (mongo_db is None and mongo_uri.strip())
             else None
         )
+        self._mongo_db = (
+            mongo_db
+            if mongo_db is not None
+            else (
+                self._mongo_client[mongo_db_name.strip() or "shop_db"]
+                if self._mongo_client is not None
+                else None
+            )
+        )
         self._restore_from_mongo_if_empty()
+        self._restore_tracking_ids_from_mongo()
+
+    def _restore_tracking_ids_from_mongo(self) -> None:
+        """Merge ai_sent_msg_ids, human_sent_msg_ids, and ai_tracked_min from MongoDB so restarts never lose owner tracking."""
+        if self._mongo_db is None:
+            return
+        try:
+            cfg = self._mongo_db["ai_support_config"].find_one(
+                {"_id": "main"},
+                {"ai_sent_msg_ids": 1, "human_sent_msg_ids": 1, "ai_tracked_min": 1},
+            ) or {}
+            for key in ("ai_sent_msg_ids", "human_sent_msg_ids"):
+                remote = cfg.get(key)
+                if isinstance(remote, list) and remote:
+                    local = self._get_kv_json(key, [])
+                    merged: list[str] = [str(x) for x in local] if isinstance(local, list) else []
+                    seen = set(merged)
+                    for item in remote:
+                        s = str(item)
+                        if s and s not in seen:
+                            seen.add(s)
+                            merged.append(s)
+                    merged = merged[-800:]
+                    with self._conn:
+                        self._conn.execute(
+                            "INSERT INTO kv_store (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (key, json.dumps(merged, ensure_ascii=False)),
+                        )
+            remote_min = cfg.get("ai_tracked_min")
+            if isinstance(remote_min, dict) and remote_min:
+                local_min = self._get_kv_json("ai_tracked_min", {})
+                merged_min = dict(local_min) if isinstance(local_min, dict) else {}
+                for k, v in remote_min.items():
+                    if k not in merged_min and str(v).lstrip("-").isdigit():
+                        merged_min[str(k)] = int(v)
+                with self._conn:
+                    self._conn.execute(
+                        "INSERT INTO kv_store (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        ("ai_tracked_min", json.dumps(merged_min, ensure_ascii=False)),
+                    )
+        except Exception:
+            pass
 
     def _restore_from_mongo_if_empty(self) -> None:
         if self._mongo_db is None:
@@ -919,11 +968,27 @@ class SupportStorage:
         if uid_key not in min_map:
             min_map[uid_key] = int(tg_msg_id)
             self._set_kv_json("ai_tracked_min", min_map)
+        if self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_messages"].update_one(
+                    {"user_id": int(user_id), "tg_msg_id": int(tg_msg_id)},
+                    {"$set": {"sender_kind": "ai"}},
+                )
+            except Exception:
+                pass
 
     def record_human_sent_id(self, user_id: int, tg_msg_id: Optional[int]) -> None:
         if not tg_msg_id:
             return
         self._append_tracked_msg_id("human_sent_msg_ids", user_id, tg_msg_id)
+        if self._mongo_db is not None:
+            try:
+                self._mongo_db["ai_messages"].update_one(
+                    {"user_id": int(user_id), "tg_msg_id": int(tg_msg_id)},
+                    {"$set": {"sender_kind": "owner"}},
+                )
+            except Exception:
+                pass
 
     def is_ai_sent_id(self, user_id: int, tg_msg_id: Optional[int]) -> bool:
         if not tg_msg_id:
@@ -1031,9 +1096,15 @@ class SupportStorage:
         content: str,
         tg_msg_id: Optional[int] = None,
         created_at: Optional[str] = None,
+        sender_kind: str = "",
     ) -> bool:
         """Insert a message, ignoring duplicates if tg_msg_id already exists. Returns True if inserted."""
         ts = created_at or self._now_iso()
+        inferred_kind = sender_kind or (
+            "customer"
+            if role == "user"
+            else ("owner" if self.is_human_owner_msg(user_id, tg_msg_id) else ("ai" if self.is_ai_sent_id(user_id, tg_msg_id) else ""))
+        )
         with self._conn:
             cur = self._conn.execute(
                 """
@@ -1043,17 +1114,24 @@ class SupportStorage:
                 (user_id, tg_msg_id, role, content, ts),
             )
             inserted = cur.rowcount > 0
-        if inserted and self._mongo_db is not None:
+        if self._mongo_db is not None:
             try:
-                self._mongo_db["ai_messages"].insert_one(
-                    {
+                if inserted:
+                    doc = {
                         "user_id": user_id,
                         "tg_msg_id": tg_msg_id,
                         "role": role,
                         "content": content,
                         "created_at": ts,
                     }
-                )
+                    if inferred_kind:
+                        doc["sender_kind"] = inferred_kind
+                    self._mongo_db["ai_messages"].insert_one(doc)
+                elif inferred_kind and tg_msg_id:
+                    self._mongo_db["ai_messages"].update_one(
+                        {"user_id": int(user_id), "tg_msg_id": int(tg_msg_id), "sender_kind": {"$exists": False}},
+                        {"$set": {"sender_kind": inferred_kind}},
+                    )
             except Exception:
                 pass
         return inserted

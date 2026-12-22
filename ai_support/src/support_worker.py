@@ -33,6 +33,7 @@ from .premium_emojis import verify_and_apply_premium_emojis
 from .storage import CustomerState, SupportStorage
 
 logger = logging.getLogger(__name__)
+_SYSTEM_SERVICE_IDS = frozenset({777000, 42777})
 
 NotifyCallback = Callable[[str], Awaitable[None]]
 EscalateCallback = Callable[[CustomerState, str, str], Awaitable[None]]
@@ -647,7 +648,7 @@ class SupportWorker:
 
         async for dialog in self._client.iter_dialogs(limit=scan_cap):
             entity = dialog.entity
-            if not isinstance(entity, User) or entity.bot or entity.id == self._self_id:
+            if not isinstance(entity, User) or entity.bot or entity.id == self._self_id or entity.id in _SYSTEM_SERVICE_IDS:
                 continue
             is_unread = int(getattr(dialog, "unread_count", 0) or 0) > 0
             if dialogs_synced >= self._config.sync_max_dialogs and not is_unread:
@@ -781,7 +782,7 @@ class SupportWorker:
                         p for p in (getattr(entity, "first_name", ""), getattr(entity, "last_name", "")) if p
                     ).strip()
                 )
-                async for msg in self._client.iter_messages(entity, limit=20):
+                async for msg in self._client.iter_messages(entity, limit=40):
                     if msg is None:
                         continue
                     file_content = ""
@@ -791,6 +792,10 @@ class SupportWorker:
                         for attr in getattr(msg.document, "attributes", []) or []:
                             if hasattr(attr, "file_name") and attr.file_name:
                                 file_name = str(attr.file_name)
+                    mdt = msg.date
+                    if mdt is not None and mdt.tzinfo is None:
+                        mdt = mdt.replace(tzinfo=timezone.utc)
+                    m_iso = mdt.isoformat() if mdt else ""
                     if file_content:
                         lines = [ln for ln in file_content.splitlines() if ln.strip()]
                         results.append(
@@ -801,17 +806,33 @@ class SupportWorker:
                                 "file_name": file_name or "file.txt",
                                 "line_count": len(lines),
                                 "content": file_content[:8000],
-                                "date": msg.date.isoformat() if msg.date else "",
+                                "date": m_iso,
                             }
                         )
-                    elif msg.message:
+                    elif msg.message or msg.media:
+                        m_body = (msg.message or "").strip() or ("[Customer sent media/attachment]" if not msg.out else "[Support sent media/attachment]")
+                        is_owner = bool(msg.out) and self._storage.is_human_owner_msg(cid, getattr(msg, "id", None))
+                        skind = ("owner" if is_owner else "ai") if msg.out else "customer"
+                        speaker = ("المالك البشري" if is_owner else "الدعم الذكي") if msg.out else "العميل"
+                        self._storage.add_message(
+                            cid,
+                            "assistant" if msg.out else "user",
+                            m_body,
+                            tg_msg_id=msg.id,
+                            created_at=m_iso or None,
+                            sender_kind=skind,
+                        )
                         results.append(
                             {
                                 "type": "message",
                                 "chat_id": cid,
+                                "username": f"@{uname}" if uname else "",
+                                "name": title,
                                 "outgoing": bool(msg.out),
-                                "date": msg.date.isoformat() if msg.date else "",
-                                "text": msg.message[:400],
+                                "sender_kind": skind,
+                                "speaker": speaker,
+                                "date": m_iso,
+                                "text": m_body[:1200],
                             }
                         )
             except Exception as exc:
@@ -828,7 +849,7 @@ class SupportWorker:
             try:
                 async for dialog in self._client.iter_dialogs(limit=500):
                     entity = dialog.entity
-                    if not isinstance(entity, User) or entity.bot or entity.id == self._self_id:
+                    if not isinstance(entity, User) or entity.bot or entity.id == self._self_id or entity.id in _SYSTEM_SERVICE_IDS:
                         continue
                     cid = int(entity.id)
                     uname = getattr(entity, "username", "") or ""
@@ -1200,7 +1221,7 @@ class SupportWorker:
         sender = await event.get_sender()
         if not isinstance(sender, User):
             return
-        if sender.bot or sender.id == self._self_id:
+        if sender.bot or sender.id == self._self_id or sender.id in _SYSTEM_SERVICE_IDS:
             return
 
         user_id = sender.id
@@ -1307,13 +1328,14 @@ class SupportWorker:
         if customer is None or customer.paused:
             return
 
-        # Fetch live recent messages directly from Telegram so AI always sees the full thread
+        # Fetch live recent messages (up to 40) directly from Telegram so AI sees FULL owner + customer thread
         live_msgs = []
+        raw_fetched: list[tuple[int, str, str, str, Optional[int]]] = []
         live_proof_ids: list[int] = []
         has_recent_dep_kw = False
         try:
             now_utc = datetime.now(timezone.utc)
-            async for m in self._client.iter_messages(user_id, limit=25):
+            async for m in self._client.iter_messages(user_id, limit=40):
                 if m is None:
                     continue
                 is_p, _, _ = self._classify_visual_proof(m)
@@ -1346,9 +1368,19 @@ class SupportWorker:
                     continue
                 m_ts = m_dt.isoformat() if m_dt else ""
                 m_role = "assistant" if m.out else "user"
-                self._storage.add_message(user_id, m_role, m_text, tg_msg_id=m.id, created_at=m_ts)
-                if m_role == "assistant" and self._storage.is_human_owner_msg(user_id, getattr(m, "id", None)):
+                is_owner = (m_role == "assistant") and self._storage.is_human_owner_msg(user_id, getattr(m, "id", None))
+                skind = ("owner" if is_owner else "ai") if m_role == "assistant" else "customer"
+                self._storage.add_message(user_id, m_role, m_text, tg_msg_id=m.id, created_at=m_ts, sender_kind=skind)
+                if is_owner:
                     m_text = f"[رد المالك البشري — له الأولوية القصوى]: {m_text}"
+                mid_i = int(getattr(m, "id", 0) or 0)
+                reply_to_id = getattr(m, "reply_to_msg_id", None) or getattr(getattr(m, "reply_to", None), "reply_to_msg_id", None)
+                raw_fetched.append((mid_i, m_role, m_text, m_ts, int(reply_to_id) if reply_to_id else None))
+            id_to_text = {mid_i: txt for mid_i, _, txt, _, _ in raw_fetched if mid_i}
+            for mid_i, m_role, m_text, m_ts, r_id in raw_fetched:
+                if r_id and r_id in id_to_text and r_id != mid_i:
+                    quoted = " ".join(id_to_text[r_id].split())[:90]
+                    m_text = f'[رداً على رسالة سابقة: "{quoted}"] {m_text}'
                 live_msgs.append((m_role, m_text, m_ts))
             for pid in reversed(live_proof_ids):
                 self._storage.update_customer_evidence(user_id, wallet_proof_seen=has_recent_dep_kw, proof_msg_id=pid)
