@@ -60,23 +60,34 @@ def _normalize_search_text(text: str) -> str:
 
 
 _SAVED_NOISE_CMD_RX = re.compile(
-    r"^(?:tg://\S+|https?://\S+|t\.me/\S+|@[A-Za-z0-9_]{3,})$|"
+    r"^(?:tg://\S+|https?://\S+|t\.me/\S+|@[A-Za-z0-9_]{3,}|\?+)$|"
     r"^\s*(?:امسح|احذف|شيل|اختبر|جرب|اعطيني|عطني|ارسلي|ارسل\s+لي|delete|remove|test)\b",
+    re.IGNORECASE,
+)
+_SAVED_RULE_PREFIX_RX = re.compile(
+    r"^(?:/rule\b|/learn\b|#rule\b|#قاعد[ةه]\b|"
+    r"(?:قاعد[ةه]|تعليمات|تعليم[ةه]|سياس[ةه]|احفظ|تذكر)\s*[:：\-]?)\s+\S+",
+    re.IGNORECASE,
+)
+_SAVED_SUPPLIER_ASSIGN_RX = re.compile(
+    r"(?=.*(?:مزود|مزوّد|مورد|supplier))(?=.*@[A-Za-z0-9_]{4,})",
     re.IGNORECASE,
 )
 
 
 def _is_actionable_saved_instruction(text: str) -> bool:
-    """Prevent bare URLs, test links, single @handles, or delete notes in Saved Messages from saving as AI rules."""
+    """Only save explicit rule/supplier instructions in Saved Messages, ignoring notes/links/tests."""
     cleaned = " ".join(str(text or "").split())
-    if len(cleaned) < 10:
-        return False
-    if _SAVED_NOISE_CMD_RX.search(cleaned):
+    if len(cleaned) < 10 or _SAVED_NOISE_CMD_RX.search(cleaned):
         return False
     no_urls = re.sub(r"(?:https?://|tg://|t\.me/)\S+", "", cleaned, flags=re.IGNORECASE).strip()
     if len(no_urls) < 10 or len(no_urls.split()) < 3:
         return False
-    return True
+    if _SAVED_RULE_PREFIX_RX.search(cleaned):
+        return True
+    if _SAVED_SUPPLIER_ASSIGN_RX.search(cleaned):
+        return True
+    return False
 
 
 class SessionDuplicatedError(SessionInvalidError):
@@ -1028,6 +1039,8 @@ class SupportWorker:
         msg_id = getattr(event.message, "id", None)
         if chat_id == self._self_id:
             if self._ai_sending_chats.get(chat_id, 0) > 0 or self._storage.is_ai_sent_id(chat_id, msg_id):
+                return
+            if getattr(event.message, "fwd_from", None) is not None:
                 return
             self_txt = (event.message.message or "").strip()
             if not self_txt or self_txt.startswith(("✅", "⚠️", "[EPHS]")):
