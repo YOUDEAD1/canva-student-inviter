@@ -110,14 +110,20 @@ def build_emoji_catalog_from_db(db: Any) -> tuple[dict[str, int], dict[str, int]
     except Exception as exc:
         logger.debug("UI emoji scan error: %s", exc)
 
-    # 2. Existing brand emojis from products / ext_products / cgpt_products
+    # 2. Existing brand emojis from products / ext_products / cgpt_products (excluding generic category fallbacks)
     try:
         srcs: list[tuple[str, str, int]] = []
-        for p in db["products"].find({"custom_emoji_id": {"$nin": [None, ""]}}, {"name_en": 1, "name_ar": 1, "name": 1, "custom_emoji_id": 1}):
+        for p in db["products"].find(
+            {"custom_emoji_id": {"$nin": [None, ""]}, "custom_emoji_fallback": {"$ne": True}},
+            {"name_en": 1, "name_ar": 1, "name": 1, "custom_emoji_id": 1},
+        ):
             eid_s = str(p.get("custom_emoji_id") or "").strip()
             if eid_s.isdigit():
                 srcs.append((str(p.get("name_en") or p.get("name_ar") or p.get("name") or ""), eid_s, 3))
-        for ep in db["ext_products"].find({"emoji_id": {"$nin": [None, ""]}, "emoji_auto": {"$ne": True}}, {"name": 1, "emoji_id": 1}):
+        for ep in db["ext_products"].find(
+            {"emoji_id": {"$nin": [None, ""]}, "emoji_auto": {"$ne": True}, "emoji_fallback": {"$ne": True}},
+            {"name": 1, "emoji_id": 1},
+        ):
             eid_s = str(ep.get("emoji_id") or "").strip()
             if eid_s.isdigit():
                 srcs.append((str(ep.get("name") or ""), eid_s, 2))
@@ -158,6 +164,32 @@ def build_emoji_catalog_from_db(db: Any) -> tuple[dict[str, int], dict[str, int]
     ui_map = {ch: max(counts, key=counts.get) for ch, counts in ui_votes.items() if counts}
     brand_map = {bk: max(counts, key=counts.get) for bk, counts in brand_votes.items() if counts}
     return ui_map, brand_map
+
+
+_CATEGORY_FALLBACK_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (r"\b(?:vpn|proxy|shield|nord\w*|panda\w*|hotspot\w*|express\w*|surfshark|ipvanish|mullvad)\b", ("🛡", "🔒", "⚡", "📦")),
+    (r"\b(?:ai|gpt\w*|claude|gemini|grok|kiro|veo\w*|sora|codex|cursor|bolt|lovable|api|bot|code|dev|token|credits?)\b", ("🤖", "🚀", "⚡", "✨", "💎")),
+    (r"\b(?:suno|udio|music|audio|video|film|tv|stream|netflix|spotify|capcut|canva|figma|design|photo|editing)\b", ("🔥", "✨", "🎉", "💎", "📦")),
+    (r"\b(?:mail|gmail|outlook|hotmail|proton|verify|verification|otp|sms|phone|number|gift|card|key|coupon)\b", ("✉", "📩", "🎁", "📦")),
+)
+
+
+def pick_category_fallback_emoji(product_name: str, ui_map: dict[str, int]) -> Optional[tuple[str, str]]:
+    """Pick an appropriate verified Premium category icon when no exact brand logo exists (never random wrong brand)."""
+    if not ui_map:
+        return None
+    low = str(product_name or "").lower()
+    for rx, choices in _CATEGORY_FALLBACK_RULES:
+        if re.search(rx, low):
+            for ch in choices:
+                eid = ui_map.get(normalize_unicode_emoji(ch))
+                if eid:
+                    return str(eid), ch
+    for ch in ("💎", "✨", "📦", "🛍", "🔥", "🚀"):
+        eid = ui_map.get(normalize_unicode_emoji(ch))
+        if eid:
+            return str(eid), ch
+    return None
 
 
 _PROTECTED_SPAN_RE = re.compile(
@@ -384,6 +416,7 @@ async def _vision_match_brand_logos(
         parsed = json.loads(m.group(0))
         if not isinstance(parsed, list):
             return []
+        target_set = {str(b or "").strip().lower() for b in missing_brands}
         matched: list[dict[str, Any]] = []
         for item in parsed:
             if not isinstance(item, dict):
@@ -392,7 +425,7 @@ async def _vision_match_brand_logos(
                 continue
             ci = item.get("candidate_index")
             brand = str(item.get("brand") or "").strip().lower()
-            if isinstance(ci, int) and 0 <= ci < len(valid_cands) and brand:
+            if isinstance(ci, int) and 0 <= ci < len(valid_cands) and brand in target_set:
                 cand = valid_cands[ci]
                 matched.append(
                     {
@@ -502,15 +535,20 @@ class PremiumEmojiSyncManager:
                             )
                         )
 
-        # 3. Find products in db.products and db.ext_products lacking a custom/brand emoji
+        # 3. Find products in db.products and db.ext_products lacking an exact brand emoji (empty or category fallback)
         missing_local = await asyncio.to_thread(
             lambda: list(
                 db["products"].find(
                     {
                         "emoji_edited": {"$ne": True},
-                        "$or": [{"custom_emoji_id": None}, {"custom_emoji_id": ""}, {"custom_emoji_id": {"$exists": False}}],
+                        "$or": [
+                            {"custom_emoji_id": None},
+                            {"custom_emoji_id": ""},
+                            {"custom_emoji_id": {"$exists": False}},
+                            {"custom_emoji_fallback": True},
+                        ],
                     },
-                    {"_id": 1, "id": 1, "name_ar": 1, "name_en": 1, "name": 1},
+                    {"_id": 1, "id": 1, "name_ar": 1, "name_en": 1, "name": 1, "custom_emoji_id": 1, "custom_emoji_fallback": 1},
                 )
             )
         )
@@ -519,17 +557,24 @@ class PremiumEmojiSyncManager:
                 db["ext_products"].find(
                     {
                         "emoji_edited": {"$ne": True},
-                        "$or": [{"emoji_id": None}, {"emoji_id": ""}, {"emoji_id": {"$exists": False}}],
+                        "$or": [
+                            {"emoji_id": None},
+                            {"emoji_id": ""},
+                            {"emoji_id": {"$exists": False}},
+                            {"emoji_fallback": True},
+                        ],
                     },
-                    {"_id": 1, "ext_id": 1, "name": 1},
+                    {"_id": 1, "ext_id": 1, "name": 1, "emoji_id": 1, "emoji_fallback": 1},
                 )
             )
         )
 
-        # First pass: apply any already-known brand_map match immediately
+        # First pass: apply any already-known brand_map match immediately (upgrading empty or fallback)
         updated_local = 0
         updated_ext = 0
         still_missing_brands: dict[str, str] = {}  # brand_tok -> representative product name
+        matched_local_ids: set[Any] = set()
+        matched_ext_ids: set[Any] = set()
 
         for p in missing_local:
             nm = str(p.get("name_en") or p.get("name_ar") or p.get("name") or "")
@@ -539,9 +584,10 @@ class PremiumEmojiSyncManager:
                 await asyncio.to_thread(
                     lambda pid=p["_id"], eid=str(matched_id): db["products"].update_one(
                         {"_id": pid, "emoji_edited": {"$ne": True}},
-                        {"$set": {"custom_emoji_id": eid, "custom_emoji_auto": True}},
+                        {"$set": {"custom_emoji_id": eid, "custom_emoji_auto": True, "custom_emoji_fallback": False}},
                     )
                 )
+                matched_local_ids.add(p["_id"])
                 updated_local += 1
             elif toks:
                 bt = toks[0]
@@ -556,9 +602,10 @@ class PremiumEmojiSyncManager:
                 await asyncio.to_thread(
                     lambda epid=ep["_id"], eid=str(matched_id): db["ext_products"].update_one(
                         {"_id": epid, "emoji_edited": {"$ne": True}},
-                        {"$set": {"emoji_id": eid, "emoji_auto": True}},
+                        {"$set": {"emoji_id": eid, "emoji_auto": True, "emoji_fallback": False}},
                     )
                 )
+                matched_ext_ids.add(ep["_id"])
                 updated_ext += 1
             elif toks:
                 bt = toks[0]
@@ -611,9 +658,10 @@ class PremiumEmojiSyncManager:
                     await asyncio.to_thread(
                         lambda pid=p["_id"], eid=eid_s: db["products"].update_one(
                             {"_id": pid, "emoji_edited": {"$ne": True}},
-                            {"$set": {"custom_emoji_id": eid, "custom_emoji_auto": True}},
+                            {"$set": {"custom_emoji_id": eid, "custom_emoji_auto": True, "custom_emoji_fallback": False}},
                         )
                     )
+                    matched_local_ids.add(p["_id"])
                     updated_local += 1
             for ep in missing_ext:
                 nm = str(ep.get("name") or "")
@@ -621,10 +669,43 @@ class PremiumEmojiSyncManager:
                     await asyncio.to_thread(
                         lambda epid=ep["_id"], eid=eid_s, ac=alt_c: db["ext_products"].update_one(
                             {"_id": epid, "emoji_edited": {"$ne": True}},
-                            {"$set": {"emoji_id": eid, "emoji_auto": True, "emoji_char": ac}},
+                            {"$set": {"emoji_id": eid, "emoji_auto": True, "emoji_char": ac, "emoji_fallback": False}},
                         )
                     )
+                    matched_ext_ids.add(ep["_id"])
                     updated_ext += 1
+
+        # 5. Category fallback ONLY for products still without any emoji after exact brand lookup
+        fallback_local, fallback_ext = 0, 0
+        for p in missing_local:
+            if p["_id"] in matched_local_ids or p.get("custom_emoji_id"):
+                continue
+            nm = str(p.get("name_en") or p.get("name_ar") or p.get("name") or "")
+            fb = pick_category_fallback_emoji(nm, ui_map)
+            if fb:
+                fb_eid, _ = fb
+                await asyncio.to_thread(
+                    lambda pid=p["_id"], eid=fb_eid: db["products"].update_one(
+                        {"_id": pid, "emoji_edited": {"$ne": True}},
+                        {"$set": {"custom_emoji_id": eid, "custom_emoji_auto": True, "custom_emoji_fallback": True}},
+                    )
+                )
+                fallback_local += 1
+
+        for ep in missing_ext:
+            if ep["_id"] in matched_ext_ids or ep.get("emoji_id"):
+                continue
+            nm = str(ep.get("name") or "")
+            fb = pick_category_fallback_emoji(nm, ui_map)
+            if fb:
+                fb_eid, fb_ch = fb
+                await asyncio.to_thread(
+                    lambda epid=ep["_id"], eid=fb_eid, ac=fb_ch: db["ext_products"].update_one(
+                        {"_id": epid, "emoji_edited": {"$ne": True}},
+                        {"$set": {"emoji_id": eid, "emoji_auto": True, "emoji_char": ac, "emoji_fallback": True}},
+                    )
+                )
+                fallback_ext += 1
 
         self._last_sync_at = now
         return {
@@ -633,6 +714,8 @@ class PremiumEmojiSyncManager:
             "brand_count": len(brand_map),
             "updated_local": updated_local,
             "updated_ext": updated_ext,
+            "fallback_local": fallback_local,
+            "fallback_ext": fallback_ext,
             "newly_discovered": newly_discovered,
             "remaining_unmatched_brands": sorted(set(still_missing_brands.keys()) - {d["brand"] for d in newly_discovered}),
         }
