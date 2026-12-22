@@ -6,6 +6,7 @@ import html
 import io
 import logging
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
@@ -39,6 +40,43 @@ EscalateCallback = Callable[[CustomerState, str, str], Awaitable[None]]
 
 class SessionInvalidError(RuntimeError):
     """Raised when the provided Telethon session is not authorized."""
+
+
+def _normalize_search_text(text: str) -> str:
+    """Fold styled Unicode fonts, Arabic variants, diacritics, and case for search matching."""
+    nfkd = unicodedata.normalize("NFKD", str(text or ""))
+    no_marks = "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn")
+    folded = (
+        no_marks.replace("\u200f", "")
+        .replace("\u200e", "")
+        .replace("\u200d", "")
+        .replace("\u0623", "\u0627")
+        .replace("\u0625", "\u0627")
+        .replace("\u0622", "\u0627")
+        .replace("\u0649", "\u064a")
+        .replace("\u0629", "\u0647")
+    )
+    return " ".join(folded.casefold().split())
+
+
+_SAVED_NOISE_CMD_RX = re.compile(
+    r"^(?:tg://\S+|https?://\S+|t\.me/\S+|@[A-Za-z0-9_]{3,})$|"
+    r"^\s*(?:امسح|احذف|شيل|اختبر|جرب|اعطيني|عطني|ارسلي|ارسل\s+لي|delete|remove|test)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_actionable_saved_instruction(text: str) -> bool:
+    """Prevent bare URLs, test links, single @handles, or delete notes in Saved Messages from saving as AI rules."""
+    cleaned = " ".join(str(text or "").split())
+    if len(cleaned) < 10:
+        return False
+    if _SAVED_NOISE_CMD_RX.search(cleaned):
+        return False
+    no_urls = re.sub(r"(?:https?://|tg://|t\.me/)\S+", "", cleaned, flags=re.IGNORECASE).strip()
+    if len(no_urls) < 10 or len(no_urls.split()) < 3:
+        return False
+    return True
 
 
 class SessionDuplicatedError(SessionInvalidError):
@@ -589,11 +627,17 @@ class SupportWorker:
         messages_imported = 0
         unanswered_recent: list[tuple[int, str]] = []
         cutoff = datetime.now(timezone.utc) - timedelta(days=max_backlog_days)
+        scan_cap = max(self._config.sync_max_dialogs * 5, 350)
 
-        async for dialog in self._client.iter_dialogs(limit=self._config.sync_max_dialogs):
+        async for dialog in self._client.iter_dialogs(limit=scan_cap):
             entity = dialog.entity
             if not isinstance(entity, User) or entity.bot or entity.id == self._self_id:
                 continue
+            is_unread = int(getattr(dialog, "unread_count", 0) or 0) > 0
+            if dialogs_synced >= self._config.sync_max_dialogs and not is_unread:
+                continue
+            if dialogs_synced >= self._config.sync_max_dialogs + 30:
+                break
 
             full_name = " ".join(
                 part for part in (entity.first_name, entity.last_name) if part
@@ -756,31 +800,114 @@ class SupportWorker:
                 results.append({"type": "error", "error": str(exc)})
             return results
 
-        results = []
-        async for msg in self._client.iter_messages(None, search=cleaned, limit=limit):
-            if msg is None:
-                continue
-            chat = await msg.get_chat()
-            chat_id = getattr(chat, "id", msg.chat_id)
-            username = getattr(chat, "username", "") or ""
-            title = (
-                getattr(chat, "title", None)
-                or " ".join(
+        results: list[dict] = []
+        seen_chat_ids: set[int] = set()
+        q_norm = _normalize_search_text(cleaned.lstrip("@"))
+        q_tokens = [t for t in re.split(r"[\s_\-]+", q_norm) if t]
+
+        # Phase A: Scan private user dialogs by display name (with/without @username), @username, or ID
+        if q_norm:
+            try:
+                async for dialog in self._client.iter_dialogs(limit=800):
+                    entity = dialog.entity
+                    if not isinstance(entity, User) or entity.bot or entity.id == self._self_id:
+                        continue
+                    cid = int(entity.id)
+                    uname = getattr(entity, "username", "") or ""
+                    full_name = " ".join(
+                        p for p in (getattr(entity, "first_name", ""), getattr(entity, "last_name", "")) if p
+                    ).strip()
+                    hay = _normalize_search_text(f"{full_name} {uname} {cid}")
+                    matched = (q_norm in hay) or (bool(q_tokens) and all(tok in hay for tok in q_tokens))
+                    if not matched:
+                        continue
+
+                    seen_chat_ids.add(cid)
+                    self._storage.upsert_customer(cid, uname, full_name)
+                    recent_msgs: list[dict[str, Any]] = []
+                    latest_text = ""
+                    latest_date = ""
+                    imported_pairs: list[tuple[int, str, str, Optional[str]]] = []
+                    async for m in self._client.iter_messages(entity, limit=6):
+                        if m is None:
+                            continue
+                        if m.document:
+                            await self._maybe_index_document(m, cid, uname, full_name)
+                        mtxt = (m.message or "").strip()
+                        if not mtxt and m.media:
+                            mtxt = "[Customer sent media/attachment]" if not m.out else "[Support sent media/attachment]"
+                        mdt = m.date
+                        if mdt is not None and mdt.tzinfo is None:
+                            mdt = mdt.replace(tzinfo=timezone.utc)
+                        mts = mdt.isoformat() if mdt else None
+                        role = "assistant" if m.out else "user"
+                        if mtxt:
+                            imported_pairs.append((m.id, role, mtxt, mts))
+                            recent_msgs.append(
+                                {
+                                    "role": role,
+                                    "outgoing": bool(m.out),
+                                    "date": mts or "",
+                                    "text": mtxt[:300],
+                                }
+                            )
+                            if not latest_text:
+                                latest_text = mtxt[:400]
+                                latest_date = mts or ""
+                    for mid, role, mtxt, mts in reversed(imported_pairs):
+                        self._storage.add_message(cid, role, mtxt, tg_msg_id=mid, created_at=mts)
+                    recent_msgs.reverse()
+                    results.append(
+                        {
+                            "match_type": "dialog_name",
+                            "chat_id": cid,
+                            "username": f"@{uname}" if uname else "",
+                            "has_username": bool(uname),
+                            "name": full_name,
+                            "unread_count": int(getattr(dialog, "unread_count", 0) or 0),
+                            "date": latest_date,
+                            "text": latest_text,
+                            "recent_messages": recent_msgs,
+                        }
+                    )
+                    if len(results) >= limit:
+                        break
+            except Exception as exc:
+                logger.warning("Dialog scan during search_telegram_messages failed: %s", exc)
+
+        # Phase B: Global message-content search across remaining chats
+        if len(results) < limit:
+            async for msg in self._client.iter_messages(None, search=cleaned, limit=limit):
+                if msg is None:
+                    continue
+                chat = await msg.get_chat()
+                if not isinstance(chat, User) or chat.bot or chat.id == self._self_id:
+                    continue
+                chat_id = int(getattr(chat, "id", msg.chat_id))
+                if chat_id in seen_chat_ids:
+                    continue
+                seen_chat_ids.add(chat_id)
+                username = getattr(chat, "username", "") or ""
+                title = " ".join(
                     p for p in (getattr(chat, "first_name", ""), getattr(chat, "last_name", "")) if p
                 ).strip()
-            )
-            if msg.document:
-                await self._maybe_index_document(msg, chat_id, username, title)
-            results.append(
-                {
-                    "chat_id": chat_id,
-                    "username": f"@{username}" if username else "",
-                    "name": title,
-                    "outgoing": bool(msg.out),
-                    "date": msg.date.isoformat() if msg.date else "",
-                    "text": (msg.message or "")[:400],
-                }
-            )
+                self._storage.upsert_customer(chat_id, username, title)
+                if msg.document:
+                    await self._maybe_index_document(msg, chat_id, username, title)
+                results.append(
+                    {
+                        "match_type": "message_text",
+                        "chat_id": chat_id,
+                        "username": f"@{username}" if username else "",
+                        "has_username": bool(username),
+                        "name": title,
+                        "outgoing": bool(msg.out),
+                        "date": msg.date.isoformat() if msg.date else "",
+                        "text": (msg.message or "")[:400],
+                    }
+                )
+                if len(results) >= limit:
+                    break
         results.extend(self._storage.search_supplier_files(cleaned, limit=5))
         return results
 
@@ -903,12 +1030,18 @@ class SupportWorker:
             self_txt = (event.message.message or "").strip()
             if not self_txt or self_txt.startswith(("✅", "⚠️", "[EPHS]")):
                 return
-            if len(self_txt) >= 6:
+            if _is_actionable_saved_instruction(self_txt):
                 try:
                     asyncio.create_task(self._handle_owner_saved_instruction(self_txt))
                 except RuntimeError:
                     pass
             return
+        try:
+            chat = await event.get_chat()
+            if isinstance(chat, User) and chat.bot:
+                return
+        except Exception:
+            pass
         if self._ai_sending_chats.get(chat_id, 0) > 0:
             self._storage.record_ai_sent_id(chat_id, msg_id)
             return

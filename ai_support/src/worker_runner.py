@@ -737,14 +737,42 @@ class MongoWorkerRunner:
 
         # 5. Handle global Telegram search request via shop_db
         search_q = str(cfg.get("search_query") or "").strip()
-        if search_q and self._worker.is_connected:
-            matches = await self._worker.search_telegram_messages(search_q, limit=15)
-            await asyncio.to_thread(
-                lambda: self._db["ai_support_config"].update_one(
-                    {"_id": "main"},
-                    {"$set": {"search_query": "", "search_results": matches}},
+        if search_q:
+            if self._worker.is_connected:
+                search_err = ""
+                try:
+                    matches = await self._worker.search_telegram_messages(search_q, limit=15)
+                except Exception as exc:
+                    logger.warning("Live Telegram search failed (%s): %s", search_q, exc)
+                    matches = []
+                    search_err = str(exc)[:200]
+                await asyncio.to_thread(
+                    lambda: self._db["ai_support_config"].update_one(
+                        {"_id": "main"},
+                        {
+                            "$set": {
+                                "search_query": "",
+                                "search_results": matches,
+                                "search_error": search_err,
+                                "search_completed_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        },
+                    )
                 )
-            )
+            else:
+                await asyncio.to_thread(
+                    lambda: self._db["ai_support_config"].update_one(
+                        {"_id": "main"},
+                        {
+                            "$set": {
+                                "search_query": "",
+                                "search_results": [],
+                                "search_error": "worker_disconnected",
+                                "search_completed_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        },
+                    )
+                )
 
         # 6. Handle queued outbound messages (e.g. supplier claims / customer corrections)
         pending_sends = cfg.get("pending_sends") or []

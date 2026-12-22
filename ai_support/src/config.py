@@ -133,7 +133,7 @@ def load_config(env_path: str | Path | None = None) -> AppConfig:
     if max_history < 1 or max_history > 50:
         raise ConfigError("MAX_HISTORY_MESSAGES must be between 1 and 50")
 
-    sync_max_dialogs = _parse_int("SYNC_MAX_DIALOGS", os.getenv("SYNC_MAX_DIALOGS", "30").strip())
+    sync_max_dialogs = _parse_int("SYNC_MAX_DIALOGS", os.getenv("SYNC_MAX_DIALOGS", "120").strip())
     sync_messages_per_dialog = _parse_int(
         "SYNC_MESSAGES_PER_DIALOG", os.getenv("SYNC_MESSAGES_PER_DIALOG", "20").strip()
     )
