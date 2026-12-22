@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from telethon import TelegramClient, events
 from telethon.errors import (
+    AuthKeyDuplicatedError,
     AuthKeyUnregisteredError,
     FloodWaitError,
     SessionExpiredError,
@@ -38,6 +39,42 @@ EscalateCallback = Callable[[CustomerState, str, str], Awaitable[None]]
 
 class SessionInvalidError(RuntimeError):
     """Raised when the provided Telethon session is not authorized."""
+
+
+class SessionDuplicatedError(SessionInvalidError):
+    """Raised when Telegram permanently revokes a session used from two IPs at once."""
+
+
+class _TelethonSessionErrorHandler(logging.Handler):
+    """Captures fatal session revocation warnings emitted asynchronously inside Telethon's update loop."""
+
+    def __init__(self, worker: "SupportWorker") -> None:
+        super().__init__(level=logging.WARNING)
+        self._worker = worker
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            exc_val = record.exc_info[1] if record.exc_info else None
+            msg = record.getMessage()
+            is_dup = isinstance(exc_val, AuthKeyDuplicatedError) or (
+                "AuthKeyDuplicatedError" in msg
+                or "two different IP addresses simultaneously" in msg
+            )
+            is_revoked = is_dup or isinstance(
+                exc_val,
+                (AuthKeyUnregisteredError, SessionExpiredError, SessionRevokedError),
+            ) or any(
+                tok in msg
+                for tok in (
+                    "AuthKeyUnregisteredError",
+                    "SessionExpiredError",
+                    "SessionRevokedError",
+                )
+            )
+            if is_revoked:
+                self._worker._record_background_session_revocation(msg, is_duplicated=is_dup)
+        except Exception:
+            pass
 
 
 class SupportWorker:
@@ -68,6 +105,10 @@ class SupportWorker:
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._running = False
         self._bot_credit_notify_cb = None
+        self._on_session_invalidated = None
+        self._session_revoked_reason: str = ""
+        self._session_revoked_is_duplicated: bool = False
+        self._telethon_log_handler: Optional[_TelethonSessionErrorHandler] = None
         self._ui_emoji_map: dict[str, int] = {}
         self._brand_emoji_map: dict[str, int] = {}
         self._ai.set_telegram_search_callback(self.search_telegram_messages)
@@ -77,6 +118,76 @@ class SupportWorker:
 
     def set_bot_credit_notify_callback(self, cb) -> None:
         self._bot_credit_notify_cb = cb
+
+    def set_session_invalidated_callback(
+        self, cb: Optional[Callable[[str, bool], Awaitable[None]]]
+    ) -> None:
+        self._on_session_invalidated = cb
+
+    def _record_background_session_revocation(self, reason: str, *, is_duplicated: bool) -> None:
+        if not self._session_revoked_reason:
+            self._session_revoked_reason = str(reason or "Session revoked")[:400]
+            self._session_revoked_is_duplicated = bool(is_duplicated)
+
+    def consume_revoked_error(self) -> Optional[tuple[str, bool]]:
+        if not self._session_revoked_reason:
+            return None
+        info = (self._session_revoked_reason, self._session_revoked_is_duplicated)
+        self._session_revoked_reason = ""
+        self._session_revoked_is_duplicated = False
+        return info
+
+    @staticmethod
+    async def _safe_disconnect(client: Optional[TelegramClient]) -> None:
+        if client is None:
+            return
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=8.0)
+        except Exception:
+            pass
+
+    def _attach_telethon_log_handler(self) -> None:
+        self._detach_telethon_log_handler()
+        handler = _TelethonSessionErrorHandler(self)
+        logging.getLogger("telethon").addHandler(handler)
+        self._telethon_log_handler = handler
+
+    def _detach_telethon_log_handler(self) -> None:
+        if self._telethon_log_handler is not None:
+            try:
+                logging.getLogger("telethon").removeHandler(self._telethon_log_handler)
+            except Exception:
+                pass
+            self._telethon_log_handler = None
+
+    async def _handle_fatal_session_error(
+        self, exc: BaseException, *, is_duplicated: Optional[bool] = None
+    ) -> None:
+        dup = (
+            bool(is_duplicated)
+            if is_duplicated is not None
+            else isinstance(exc, AuthKeyDuplicatedError)
+            or "two different IP addresses simultaneously" in str(exc)
+        )
+        reason = str(exc or ("AuthKeyDuplicatedError" if dup else "SessionInvalidError"))[:400]
+        logger.error("Support session became invalid (duplicated=%s): %s", dup, reason)
+        await self.stop()
+        if self._on_session_invalidated is not None:
+            try:
+                await self._on_session_invalidated(reason, dup)
+                return
+            except Exception as cb_exc:
+                logger.warning("Session invalidation callback failed: %s", cb_exc)
+        if dup:
+            await self._on_notify_admin(
+                "🚨 تم إيقاف سيشن حساب الدعم نهائياً بسبب الاتصال من IP مزدوج في نفس الوقت (AuthKeyDuplicatedError)!\n"
+                "لا يمكن إعادة استخدام السيشن القديم. استخرج StringSession جديداً وأرسله عبر `/set_session`."
+            )
+        else:
+            await self._on_notify_admin(
+                "🚨 انتهت صلاحية سيشن حساب الدعم الفني أو تم تسجيل الخروج!\n"
+                "استخدم `/set_session` أو `/login` لإعادة ربط الحساب."
+            )
 
     def set_premium_emoji_catalog(self, ui_map: dict[str, int], brand_map: dict[str, int]) -> None:
         self._ui_emoji_map = dict(ui_map or {})
@@ -341,15 +452,32 @@ class SupportWorker:
 
     @property
     def is_connected(self) -> bool:
-        return bool(self._running and self._client is not None and self._client.is_connected())
+        return bool(
+            self._running
+            and not self._session_revoked_reason
+            and self._client is not None
+            and self._client.is_connected()
+        )
 
     @property
     def account_label(self) -> str:
         return self._account_label
 
+    def _raise_if_revoked(self) -> None:
+        if self._session_revoked_reason:
+            reason = self._session_revoked_reason
+            is_dup = self._session_revoked_is_duplicated
+            self._session_revoked_reason = ""
+            self._session_revoked_is_duplicated = False
+            if is_dup:
+                raise SessionDuplicatedError(reason)
+            raise SessionInvalidError(reason)
+
     async def start(self, session_string: str) -> str:
         """Connect with the given StringSession, verify authorization, and start listening."""
         await self.stop()
+        self._session_revoked_reason = ""
+        self._session_revoked_is_duplicated = False
 
         cleaned = "".join(session_string.replace("\u2014", "--").replace("\u2013", "--").split())
         if not cleaned:
@@ -357,20 +485,26 @@ class SupportWorker:
         if not cleaned.isascii():
             raise SessionInvalidError("Session string contains non-ASCII characters; please copy the raw ASCII StringSession.")
 
+        try:
+            session_obj = StringSession(cleaned)
+        except Exception as exc:
+            raise SessionInvalidError(f"Invalid StringSession format: {exc}") from exc
+
         client = TelegramClient(
-            StringSession(cleaned),
+            session_obj,
             self._config.tg_api_id,
             self._config.tg_api_hash,
         )
-        await client.connect()
+        self._attach_telethon_log_handler()
         try:
+            await client.connect()
+            self._raise_if_revoked()
+
             if not await client.is_user_authorized():
-                await client.disconnect()
                 raise SessionInvalidError("Session is not authorized or has expired")
 
             me = await client.get_me()
             if not isinstance(me, User):
-                await client.disconnect()
                 raise SessionInvalidError("Session does not belong to a Telegram user account")
 
             self._self_id = me.id
@@ -391,24 +525,48 @@ class SupportWorker:
             # Warm Telethon entity cache for recent dialogs
             try:
                 await client.get_dialogs(limit=100)
+            except AuthKeyDuplicatedError as dup_exc:
+                raise SessionDuplicatedError(str(dup_exc)) from dup_exc
+            except (AuthKeyUnregisteredError, SessionExpiredError, SessionRevokedError) as rev_exc:
+                raise SessionInvalidError(str(rev_exc)) from rev_exc
             except Exception:
                 pass
+            if self._session_revoked_reason:
+                self._client = None
+                self._running = False
+                self._self_id = None
+                self._account_label = ""
+                self._raise_if_revoked()
             logger.info("SupportWorker started as %s", self._account_label)
             return self._account_label
+        except AuthKeyDuplicatedError as exc:
+            self._detach_telethon_log_handler()
+            await self._safe_disconnect(client)
+            raise SessionDuplicatedError(str(exc)) from exc
+        except (AuthKeyUnregisteredError, SessionExpiredError, SessionRevokedError) as exc:
+            self._detach_telethon_log_handler()
+            await self._safe_disconnect(client)
+            raise SessionInvalidError(str(exc)) from exc
+        except SessionInvalidError:
+            self._detach_telethon_log_handler()
+            await self._safe_disconnect(client)
+            raise
         except Exception:
-            if client.is_connected():
-                await client.disconnect()
+            self._detach_telethon_log_handler()
+            await self._safe_disconnect(client)
+            self._raise_if_revoked()
             raise
 
     async def stop(self) -> None:
         self._running = False
+        self._detach_telethon_log_handler()
         for task in list(self._pending_tasks.values()):
             task.cancel()
         self._pending_tasks.clear()
 
         if self._client is not None:
             try:
-                await self._client.disconnect()
+                await asyncio.wait_for(self._client.disconnect(), timeout=8.0)
             except Exception as exc:
                 logger.warning("Error disconnecting support client: %s", exc)
             self._client = None
@@ -1168,10 +1326,10 @@ class SupportWorker:
             await self._on_notify_admin(
                 f"⏳ تيليجرام فرض انتظار مؤقت ({exc.seconds} ثانية) على حساب الدعم الفني."
             )
-        except (AuthKeyUnregisteredError, SessionExpiredError, SessionRevokedError) as exc:
-            logger.error("Support session became invalid: %s", exc)
-            await self.stop()
-            await self._on_notify_admin(
-                "🚨 انتهت صلاحية سيشن حساب الدعم الفني أو تم تسجيل الخروج!\n"
-                "استخدم `/set_session` أو `/login` لإعادة ربط الحساب."
-            )
+        except (
+            AuthKeyDuplicatedError,
+            AuthKeyUnregisteredError,
+            SessionExpiredError,
+            SessionRevokedError,
+        ) as exc:
+            await self._handle_fatal_session_error(exc)

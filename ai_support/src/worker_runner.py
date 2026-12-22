@@ -1,21 +1,128 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+import os
+import socket
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
 
 import httpx
-from pymongo import MongoClient
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from .ai_client import AIClient
 from .config import AppConfig
 from .premium_emojis import PremiumEmojiSyncManager, build_emoji_catalog_from_db
 from .storage import CustomerState, SupportStorage
-from .support_worker import SessionInvalidError, SupportWorker
+from .support_worker import SessionDuplicatedError, SessionInvalidError, SupportWorker
 
 logger = logging.getLogger(__name__)
+
+
+def _clean_session(raw: str) -> str:
+    return "".join(str(raw or "").replace("\u2014", "--").replace("\u2013", "--").split())
+
+
+def _session_sha256(raw: str) -> str:
+    cleaned = _clean_session(raw)
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest() if cleaned else ""
+
+
+class MongoSessionLease:
+    """Distributed MongoDB lease ensuring at most one instance uses a Telethon session at a time."""
+
+    def __init__(
+        self,
+        collection: Any,
+        *,
+        owner_id: Optional[str] = None,
+        ttl_seconds: float = 45.0,
+    ) -> None:
+        self._col = collection
+        self._host = socket.gethostname()[:48]
+        self._pid = os.getpid()
+        self._owner_id = owner_id or f"{self._host}:{self._pid}:{uuid.uuid4().hex[:8]}"
+        self._ttl_seconds = max(15.0, float(ttl_seconds))
+
+    @property
+    def owner_id(self) -> str:
+        return self._owner_id
+
+    @staticmethod
+    def lease_key(session_sha: str) -> str:
+        return f"ai_support_session:{session_sha[:24]}"
+
+    def acquire(self, session_sha: str) -> tuple[bool, str]:
+        if not session_sha:
+            return False, "empty session hash"
+        key = self.lease_key(session_sha)
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=self._ttl_seconds)
+        try:
+            doc = self._col.find_one_and_update(
+                {
+                    "_id": key,
+                    "$or": [
+                        {"owner": self._owner_id},
+                        {"expires_at": {"$lte": now}},
+                    ],
+                },
+                {
+                    "$set": {
+                        "owner": self._owner_id,
+                        "host": self._host,
+                        "pid": self._pid,
+                        "session_sha": session_sha,
+                        "heartbeat_at": now,
+                        "expires_at": expires,
+                    },
+                    "$setOnInsert": {"acquired_at": now},
+                },
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+            if isinstance(doc, dict) and doc.get("owner") == self._owner_id:
+                return True, ""
+            return False, "lease held by another worker"
+        except DuplicateKeyError:
+            holder = self._col.find_one({"_id": key}) or {}
+            holder_owner = str(holder.get("owner") or "unknown")
+            holder_exp = holder.get("expires_at")
+            return False, f"owner={holder_owner}, expires_at={holder_exp}"
+        except PyMongoError as exc:
+            logger.warning("Session lease acquire Mongo error: %s", exc)
+            return False, f"mongo error: {exc}"
+
+    def renew(self, session_sha: str) -> Optional[bool]:
+        """Extend an active lease. Returns True if owned, False if lost, None on transient DB error."""
+        if not session_sha:
+            return False
+        key = self.lease_key(session_sha)
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=self._ttl_seconds)
+        try:
+            doc = self._col.find_one_and_update(
+                {"_id": key, "owner": self._owner_id},
+                {"$set": {"heartbeat_at": now, "expires_at": expires}},
+                return_document=ReturnDocument.AFTER,
+            )
+            return bool(isinstance(doc, dict) and doc.get("owner") == self._owner_id)
+        except PyMongoError as exc:
+            logger.warning("Session lease renew transient Mongo error: %s", exc)
+            return None
+
+    def release(self, session_sha: str) -> None:
+        if not session_sha:
+            return
+        try:
+            self._col.delete_one({"_id": self.lease_key(session_sha), "owner": self._owner_id})
+        except Exception as exc:
+            logger.debug("Session lease release skipped: %s", exc)
 
 
 class MongoWorkerRunner:
@@ -41,7 +148,15 @@ class MongoWorkerRunner:
             on_escalate=self._handle_escalation,
         )
         self._worker.set_bot_credit_notify_callback(self._notify_bot_credit_fallback)
+        self._worker.set_session_invalidated_callback(self._on_worker_session_invalidated)
+        self._lease = MongoSessionLease(self._db["runtime_leases"], ttl_seconds=45.0)
         self._active_session: str = ""
+        self._active_session_sha: str = ""
+        self._dead_session_hashes: set[str] = set()
+        self._notified_dead_hashes: set[str] = set()
+        self._next_connect_retry_mono: float = 0.0
+        self._connect_fail_streak: int = 0
+        self._last_lease_renew_mono: float = 0.0
         self._running = False
         self._tick_count = 0
         self._emoji_sync = PremiumEmojiSyncManager()
@@ -180,6 +295,109 @@ class MongoWorkerRunner:
             except Exception as exc:
                 logger.warning("Failed to notify admin %s via Bot API: %s", admin_id, exc)
 
+    async def _notify_admins_html(self, html_text: str) -> None:
+        url = f"https://api.telegram.org/bot{self._config.tg_bot_token}/sendMessage"
+        admin_ids = await asyncio.to_thread(self._get_all_admin_ids)
+        for admin_id in admin_ids:
+            try:
+                await self._http.post(
+                    url,
+                    json={"chat_id": admin_id, "text": html_text, "parse_mode": "HTML"},
+                )
+            except Exception as exc:
+                logger.warning("Failed HTML notify admin %s via Bot API: %s", admin_id, exc)
+
+    async def _on_worker_session_invalidated(self, reason: str, is_duplicated: bool) -> None:
+        ref = self._active_session or self._active_session_sha
+        await self._invalidate_dead_session(ref, reason, is_duplicated=is_duplicated)
+
+    async def _invalidate_dead_session(
+        self, session_or_sha: str, reason: str, *, is_duplicated: bool
+    ) -> None:
+        """Stop client, release lease, purge/blacklist revoked session, and notify admins once."""
+        cleaned = _clean_session(session_or_sha)
+        sha = (
+            cleaned
+            if len(cleaned) == 64 and all(c in "0123456789abcdef" for c in cleaned.lower())
+            else _session_sha256(cleaned)
+        )
+        if not sha:
+            sha = self._active_session_sha
+
+        if sha:
+            self._dead_session_hashes.add(sha)
+
+        await self._worker.stop()
+        if sha:
+            await asyncio.to_thread(self._lease.release, sha)
+        if self._active_session_sha and self._active_session_sha != sha:
+            await asyncio.to_thread(self._lease.release, self._active_session_sha)
+
+        self._active_session = ""
+        self._active_session_sha = ""
+        self._connect_fail_streak = 0
+        self._next_connect_retry_mono = 0.0
+
+        try:
+            local_sess = self._storage.get_support_session()
+            if local_sess and (not sha or _session_sha256(local_sess) == sha):
+                self._storage.clear_support_session()
+        except Exception:
+            pass
+
+        status_txt = "تلف السيشن (اتصال من IP مزدوج) ❌" if is_duplicated else "خطأ في السيشن ❌"
+
+        def _persist_revocation() -> None:
+            cur = self._db["ai_support_config"].find_one({"_id": "main"}) or {}
+            updates: dict[str, Any] = {
+                "worker_status": status_txt,
+                "worker_account": "غير مربوط",
+                "worker_heartbeat": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "worker_error": str(reason)[:400],
+            }
+            if sha:
+                updates["revoked_session_sha"] = sha
+            cur_sess = _clean_session(str(cur.get("support_session") or ""))
+            if cur_sess and (not sha or _session_sha256(cur_sess) == sha):
+                updates["support_session"] = ""
+            self._db["ai_support_config"].update_one({"_id": "main"}, {"$set": updates}, upsert=True)
+
+        await asyncio.to_thread(_persist_revocation)
+
+        dedup_key = sha or ("dup:" + str(reason)[:40])
+        if dedup_key not in self._notified_dead_hashes:
+            self._notified_dead_hashes.add(dedup_key)
+            env_matches = bool(
+                sha
+                and self._config.initial_support_session
+                and _session_sha256(self._config.initial_support_session) == sha
+            )
+            env_hint = (
+                "\n⚠️ ملاحظة: نفس السيشن التالف موجود أيضاً في متغير <code>TG_SUPPORT_SESSION</code> على Render — احذفه أو حدّثه."
+                if env_matches
+                else ""
+            )
+            if is_duplicated:
+                alert = (
+                    "🚨 <b>تم إيقاف سيشن حساب الدعم (@LARA_V2) نهائياً من تيليجرام</b>\n\n"
+                    "• <b>السبب:</b> تم استخدام نفس ملف/نص السيشن من <b>جهازين أو عنوانَي IP في نفس الوقت</b> "
+                    "(<code>AuthKeyDuplicatedError</code>)، لذلك أبطله تيليجرام نهائياً.\n"
+                    "• تم مسح السيشن التالف وإيقاف محاولات إعادة الاتصال لمنع الحظر.\n\n"
+                    "🛠 <b>الحل المطلوب:</b>\n"
+                    "1) تأكد أن حساب الدعم لا يعمل في أي سكريبت أو خادم آخر.\n"
+                    "2) استخرج <b>Telethon StringSession</b> جديداً كلياً.\n"
+                    "3) ادخل إلى <b>🤖 الدعم الفني AI ← 📱 ربط سيشن حساب الدعم</b> وأرسله."
+                    f"{env_hint}"
+                )
+            else:
+                alert = (
+                    "🚨 <b>سيشن حساب الدعم الفني انتهت صلاحيته أو غير صالح</b>\n\n"
+                    f"• <b>التفاصيل:</b> <code>{html.escape(str(reason)[:220])}</code>\n"
+                    "• يرجى استخراج <b>StringSession</b> جديد وربطه من لوحة الدعم."
+                    f"{env_hint}"
+                )
+            await self._notify_admins_html(alert)
+
     async def _handle_escalation(
         self, customer: CustomerState, user_text: str, ai_reply: str
     ) -> None:
@@ -206,17 +424,24 @@ class MongoWorkerRunner:
         doc = self._db["ai_support_config"].find_one({"_id": "main"})
         return doc or {}
 
-    def _write_worker_status(self, status: str, account: str, error: str = "") -> None:
+    def _write_worker_status(
+        self,
+        status: str,
+        account: str,
+        error: str = "",
+        *,
+        preserve_error: bool = False,
+    ) -> None:
+        updates: dict[str, Any] = {
+            "worker_status": status,
+            "worker_account": account,
+            "worker_heartbeat": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        }
+        if not preserve_error:
+            updates["worker_error"] = error
         self._db["ai_support_config"].update_one(
             {"_id": "main"},
-            {
-                "$set": {
-                    "worker_status": status,
-                    "worker_account": account,
-                    "worker_heartbeat": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                    "worker_error": error,
-                }
-            },
+            {"$set": updates},
             upsert=True,
         )
 
@@ -329,40 +554,157 @@ class MongoWorkerRunner:
         except Exception:
             pass
 
-        # 3. Sync support session
-        desired_session = str(
+        # 3. Handle asynchronous revocation detected inside Telethon background tasks
+        revoked_info = self._worker.consume_revoked_error()
+        if revoked_info is not None:
+            await self._invalidate_dead_session(
+                self._active_session or self._active_session_sha,
+                revoked_info[0],
+                is_duplicated=revoked_info[1],
+            )
+            return
+
+        # 3a. Renew active distributed lease so split-brain containers never overlap on Telegram
+        if self._active_session_sha and self._worker.is_connected:
+            now_mono = time.monotonic()
+            if now_mono - self._last_lease_renew_mono >= 10.0:
+                lease_ok = await asyncio.to_thread(self._lease.renew, self._active_session_sha)
+                if lease_ok is True:
+                    self._last_lease_renew_mono = now_mono
+                elif lease_ok is False:
+                    logger.critical(
+                        "Lost distributed Telethon session lease (%s); disconnecting immediately to prevent AuthKeyDuplicatedError!",
+                        self._active_session_sha[:12],
+                    )
+                    await self._worker.stop()
+                    self._active_session = ""
+                    self._active_session_sha = ""
+                    await asyncio.to_thread(
+                        self._write_worker_status,
+                        "بانتظار إغلاق النسخة السابقة ⏳",
+                        "غير مربوط",
+                        "تم فقدان قفل الجلسة الموزّع — جاري الانتظار لتجنب تعارض IP.",
+                    )
+                    return
+
+        # 3b. Sync support session under atomic MongoDB session lease
+        revoked_sha_db = str(cfg.get("revoked_session_sha") or "").strip()
+        if revoked_sha_db:
+            self._dead_session_hashes.add(revoked_sha_db)
+
+        raw_desired = str(
             cfg.get("support_session")
             or self._storage.get_support_session()
             or self._config.initial_support_session
             or ""
         ).strip()
+        desired_session = _clean_session(raw_desired)
+        desired_sha = _session_sha256(desired_session)
 
-        if desired_session != self._active_session:
-            if not desired_session:
+        if desired_session and desired_sha in self._dead_session_hashes:
+            if self._active_session:
+                old_sha = self._active_session_sha
                 await self._worker.stop()
+                if old_sha:
+                    await asyncio.to_thread(self._lease.release, old_sha)
                 self._active_session = ""
+                self._active_session_sha = ""
+            await asyncio.to_thread(
+                self._write_worker_status,
+                "تلف السيشن (اتصال من IP مزدوج) ❌",
+                "غير مربوط",
+                preserve_error=True,
+            )
+            desired_session = ""
+            desired_sha = ""
+
+        need_connect = bool(desired_session) and (
+            desired_session != self._active_session or not self._worker.is_connected
+        )
+        if not desired_session:
+            if self._active_session or self._active_session_sha:
+                old_sha = self._active_session_sha
+                await self._worker.stop()
+                if old_sha:
+                    await asyncio.to_thread(self._lease.release, old_sha)
+                self._active_session = ""
+                self._active_session_sha = ""
+            existing_status = str(cfg.get("worker_status") or "")
+            existing_err = str(cfg.get("worker_error") or "")
+            if existing_err and ("تلف السيشن" in existing_status or "خطأ في السيشن" in existing_status):
+                await asyncio.to_thread(
+                    self._write_worker_status,
+                    existing_status,
+                    "غير مربوط",
+                    preserve_error=True,
+                )
+            else:
                 await asyncio.to_thread(
                     self._write_worker_status, "متوقف (لا يوجد سيشن)", "غير مربوط", ""
                 )
+        elif need_connect:
+            now_mono = time.monotonic()
+            if now_mono < self._next_connect_retry_mono:
+                pass
             else:
-                try:
-                    label = await self._worker.start(desired_session)
-                    self._active_session = desired_session
-                    self._storage.save_support_session(desired_session)
-                    await asyncio.to_thread(
-                        self._write_worker_status, "متصل ويعمل ✅", label, ""
-                    )
-                    if self._config.auto_sync_history:
-                        await self._worker.sync_account_history(analyze_style=True)
-                except SessionInvalidError as exc:
+                if self._active_session_sha and self._active_session_sha != desired_sha:
+                    old_sha = self._active_session_sha
+                    await self._worker.stop()
+                    await asyncio.to_thread(self._lease.release, old_sha)
                     self._active_session = ""
-                    await asyncio.to_thread(
-                        self._write_worker_status, "خطأ في السيشن ❌", "غير مربوط", str(exc)
+                    self._active_session_sha = ""
+
+                acquired, holder_info = await asyncio.to_thread(self._lease.acquire, desired_sha)
+                if not acquired:
+                    logger.warning(
+                        "Skipping Telethon connect: active session lease %s held (%s)",
+                        desired_sha[:12],
+                        holder_info,
                     )
-                except Exception as exc:
+                    await self._worker.stop()
+                    self._active_session = ""
+                    self._active_session_sha = ""
                     await asyncio.to_thread(
-                        self._write_worker_status, "خطأ اتصال ⚠️", "غير مربوط", str(exc)
+                        self._write_worker_status,
+                        "بانتظار إغلاق النسخة السابقة ⏳",
+                        "غير مربوط",
+                        f"يوجد خادم/نسخة أخرى متصلة بنفس السيشن ({holder_info}). جاري الانتظار لحمايته من AuthKeyDuplicatedError.",
                     )
+                else:
+                    try:
+                        label = await self._worker.start(desired_session)
+                        self._connect_fail_streak = 0
+                        self._next_connect_retry_mono = 0.0
+                        self._active_session = desired_session
+                        self._active_session_sha = desired_sha
+                        self._last_lease_renew_mono = time.monotonic()
+                        self._storage.save_support_session(desired_session)
+                        await asyncio.to_thread(
+                            self._write_worker_status, "متصل ويعمل ✅", label, ""
+                        )
+                        if self._config.auto_sync_history:
+                            await self._worker.sync_account_history(analyze_style=True)
+                    except SessionDuplicatedError as exc:
+                        await self._invalidate_dead_session(
+                            desired_session, str(exc), is_duplicated=True
+                        )
+                    except SessionInvalidError as exc:
+                        await self._invalidate_dead_session(
+                            desired_session, str(exc), is_duplicated=False
+                        )
+                    except Exception as exc:
+                        await asyncio.to_thread(self._lease.release, desired_sha)
+                        self._active_session = ""
+                        self._active_session_sha = ""
+                        self._connect_fail_streak += 1
+                        backoff = min(60.0, 5.0 * (2 ** min(4, self._connect_fail_streak)))
+                        self._next_connect_retry_mono = time.monotonic() + backoff
+                        logger.warning(
+                            "SupportWorker connect failed (retry in %.0fs): %s", backoff, exc
+                        )
+                        await asyncio.to_thread(
+                            self._write_worker_status, "خطأ اتصال ⚠️", "غير مربوط", str(exc)
+                        )
         else:
             status = "متصل ويعمل ✅" if self._worker.is_connected else "بانتظار ربط السيشن ⏳"
             account = self._worker.account_label or "غير مربوط"
@@ -472,18 +814,31 @@ class MongoWorkerRunner:
             except Exception:
                 pass
 
+    def request_stop(self) -> None:
+        self._running = False
+
     async def start(self) -> None:
         self._running = True
-        logger.info("MongoWorkerRunner started (controlled by LARA STOCK MongoDB)")
+        logger.info("MongoWorkerRunner started (owner=%s, controlled by LARA STOCK MongoDB)", self._lease.owner_id)
         while self._running:
             try:
                 await self._sync_once()
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 logger.exception("Error in MongoWorkerRunner sync loop: %s", exc)
+            if not self._running:
+                break
             await asyncio.sleep(5.0)
 
     async def stop(self) -> None:
         self._running = False
+        if self._emoji_sync_task is not None and not self._emoji_sync_task.done():
+            self._emoji_sync_task.cancel()
         await self._worker.stop()
+        if self._active_session_sha:
+            await asyncio.to_thread(self._lease.release, self._active_session_sha)
+        self._active_session = ""
+        self._active_session_sha = ""
         await self._http.aclose()
         self._mongo.close()

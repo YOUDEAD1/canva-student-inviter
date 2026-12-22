@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import signal
 import sys
 
 from .admin_bot import AdminBot
@@ -93,8 +94,38 @@ async def _run() -> None:
         "on",
     }
     health_server = await _start_health_server() if enable_health else None
+    loop = asyncio.get_running_loop()
+    current_task = asyncio.current_task()
+
+    def _on_shutdown_signal(sig_name: str) -> None:
+        logger.info("Received %s; stopping runner and disconnecting Telethon cleanly...", sig_name)
+        for s_name in ("SIGTERM", "SIGINT"):
+            sig_obj = getattr(signal, s_name, None)
+            if sig_obj is not None:
+                try:
+                    loop.remove_signal_handler(sig_obj)
+                except Exception:
+                    pass
+        req_stop = getattr(runner, "request_stop", None)
+        if callable(req_stop):
+            req_stop()
+        if current_task is not None and not current_task.done():
+            current_task.cancel()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is None:
+            continue
+        try:
+            loop.add_signal_handler(sig_obj, _on_shutdown_signal, sig_name)
+        except (NotImplementedError, RuntimeError):
+            pass
+
     try:
-        await runner.start()
+        try:
+            await runner.start()
+        except asyncio.CancelledError:
+            logger.info("Runner cancelled for clean shutdown")
     finally:
         if health_server is not None:
             health_server.close()
