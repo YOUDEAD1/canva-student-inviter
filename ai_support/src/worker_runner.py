@@ -11,6 +11,7 @@ from pymongo import MongoClient
 
 from .ai_client import AIClient
 from .config import AppConfig
+from .premium_emojis import PremiumEmojiSyncManager, build_emoji_catalog_from_db
 from .storage import CustomerState, SupportStorage
 from .support_worker import SessionInvalidError, SupportWorker
 
@@ -43,6 +44,8 @@ class MongoWorkerRunner:
         self._active_session: str = ""
         self._running = False
         self._tick_count = 0
+        self._emoji_sync = PremiumEmojiSyncManager()
+        self._emoji_sync_task: Optional[asyncio.Task[None]] = None
 
     async def _notify_bot_credit_fallback(
         self,
@@ -365,6 +368,20 @@ class MongoWorkerRunner:
             account = self._worker.account_label or "غير مربوط"
             await asyncio.to_thread(self._write_worker_status, status, account, "")
 
+        # 3b. Refresh Telegram Premium UI/brand emoji map into SupportWorker & sync missing product emojis via @LARA_V2
+        if self._tick_count == 1 or self._tick_count % 120 == 0:
+            try:
+                ui_map, brand_map = await asyncio.to_thread(build_emoji_catalog_from_db, self._db)
+                self._worker.set_premium_emoji_catalog(ui_map, brand_map)
+            except Exception as exc:
+                logger.debug("Emoji catalog refresh skipped: %s", exc)
+
+        emoji_req = bool(cfg.get("emoji_sync_requested"))
+        if self._worker.is_connected and (self._emoji_sync_task is None or self._emoji_sync_task.done()):
+            should_run_emoji = emoji_req or (self._tick_count >= 3 and self._emoji_sync._last_sync_at is None) or (self._tick_count % 2880 == 0)
+            if should_run_emoji:
+                self._emoji_sync_task = asyncio.create_task(self._run_premium_emoji_sync(force=emoji_req))
+
         # 4. Handle manual history sync request from LARA STOCK panel
         if cfg.get("sync_requested") and self._worker.is_connected:
             try:
@@ -414,6 +431,46 @@ class MongoWorkerRunner:
                     {"_id": "main"}, {"$set": {"pending_sends": []}}
                 )
             )
+
+    async def _run_premium_emoji_sync(self, *, force: bool = False) -> None:
+        try:
+            res = await self._emoji_sync.sync_catalog_and_missing_products(
+                self._worker._client,
+                self._db,
+                self._ai,
+                force=force,
+            )
+            ui_map, brand_map = await asyncio.to_thread(build_emoji_catalog_from_db, self._db)
+            self._worker.set_premium_emoji_catalog(ui_map, brand_map)
+            await asyncio.to_thread(
+                lambda: self._db["ai_support_config"].update_one(
+                    {"_id": "main"},
+                    {"$set": {"emoji_sync_requested": False, "emoji_sync_last_result": res}},
+                    upsert=True,
+                )
+            )
+            if res.get("newly_discovered") or (force and (res.get("updated_local") or res.get("updated_ext"))):
+                disc_lines = "\n".join(
+                    f"• <b>{html.escape(str(d.get('brand', '')))}</b> ← <code>{html.escape(str(d.get('custom_emoji_id', '')))}</code> ({html.escape(str(d.get('sample_product', ''))[:40])})"
+                    for d in (res.get("newly_discovered") or [])[:10]
+                )
+                note = (
+                    f"🎨 <b>مزامنة إيموجيات البريميم للمنتجات عبر حساب الدعم (@LARA_V2)</b>\n"
+                    f"• منتجات محلية محدّثة: <code>{res.get('updated_local', 0)}</code> | API: <code>{res.get('updated_ext', 0)}</code>\n"
+                    f"• إيموجيات مكتشفة جديدة: <code>{len(res.get('newly_discovered') or [])}</code>\n"
+                    + (f"\n{disc_lines}" if disc_lines else "")
+                )
+                await self._notify_admins(note)
+        except Exception as exc:
+            logger.warning("Premium emoji sync failed: %s", exc)
+            try:
+                await asyncio.to_thread(
+                    lambda: self._db["ai_support_config"].update_one(
+                        {"_id": "main"}, {"$set": {"emoji_sync_requested": False}}
+                    )
+                )
+            except Exception:
+                pass
 
     async def start(self) -> None:
         self._running = True

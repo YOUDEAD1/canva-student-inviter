@@ -27,6 +27,7 @@ from .ai_client import (
     redact_sensitive_text,
 )
 from .config import AppConfig
+from .premium_emojis import apply_premium_emoji_entities
 from .storage import CustomerState, SupportStorage
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,8 @@ class SupportWorker:
         self._user_locks: dict[int, asyncio.Lock] = {}
         self._running = False
         self._bot_credit_notify_cb = None
+        self._ui_emoji_map: dict[str, int] = {}
+        self._brand_emoji_map: dict[str, int] = {}
         self._ai.set_telegram_search_callback(self.search_telegram_messages)
         self._ai.set_learn_knowledge_callback(self._save_verified_learning)
         self._ai.set_send_peer_callback(self._send_peer_from_tool)
@@ -74,6 +77,35 @@ class SupportWorker:
 
     def set_bot_credit_notify_callback(self, cb) -> None:
         self._bot_credit_notify_cb = cb
+
+    def set_premium_emoji_catalog(self, ui_map: dict[str, int], brand_map: dict[str, int]) -> None:
+        self._ui_emoji_map = dict(ui_map or {})
+        self._brand_emoji_map = dict(brand_map or {})
+
+    async def _send_text_message(
+        self,
+        target: Any,
+        text: str,
+        *,
+        allow_brand_prefix: bool = True,
+    ) -> Any:
+        rendered_text = text
+        entities = None
+        if self._ui_emoji_map or self._brand_emoji_map:
+            rendered_text, entities = apply_premium_emoji_entities(
+                text,
+                self._ui_emoji_map,
+                self._brand_emoji_map,
+                allow_brand_prefix=allow_brand_prefix,
+            )
+        if entities:
+            try:
+                return await self._client.send_message(target, rendered_text, formatting_entities=entities)
+            except FloodWaitError:
+                raise
+            except Exception as exc:
+                logger.debug("Premium custom emoji send fallback to plain text (%s): %s", target, exc)
+        return await self._client.send_message(target, text)
 
     async def _dispatch_bot_credit_notice(self, **kwargs) -> None:
         if self._bot_credit_notify_cb is not None:
@@ -652,7 +684,7 @@ class SupportWorker:
                         res_media = await self._client.send_file(target, file_arg, caption=text)
                         sent_items = list(res_media) if isinstance(res_media, list) else [res_media]
                     else:
-                        sent_txt = await self._client.send_message(target, text)
+                        sent_txt = await self._send_text_message(target, text, allow_brand_prefix=False)
                         sent_items.append(sent_txt)
                         res_media = await self._client.send_file(
                             target, file_arg, caption="📎 Customer proof screenshots attached."
@@ -666,9 +698,9 @@ class SupportWorker:
                             bio.seek(0)
                         except Exception:
                             pass
-                    sent_items = [await self._client.send_message(target, text)]
+                    sent_items = [await self._send_text_message(target, text, allow_brand_prefix=False)]
             else:
-                sent_items = [await self._client.send_message(target, text)]
+                sent_items = [await self._send_text_message(target, text, allow_brand_prefix=not bool(proof_from_user_id))]
 
             first_sent = sent_items[0] if sent_items else None
             real_uid = int(getattr(first_sent, "chat_id", None) or resolved_uid or user_id or 0)
@@ -1111,7 +1143,11 @@ class SupportWorker:
             )
             self._ai_sending_chats[user_id] = self._ai_sending_chats.get(user_id, 0) + 1
             try:
-                sent = await self._client.send_message(user_id, safe_text)
+                sent = await self._send_text_message(
+                    user_id,
+                    safe_text,
+                    allow_brand_prefix=not is_supplier,
+                )
                 self._storage.record_ai_sent_id(user_id, getattr(sent, "id", None))
                 self._storage.add_message(
                     user_id, "assistant", safe_text, tg_msg_id=sent.id
