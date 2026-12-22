@@ -810,7 +810,7 @@ class SupportWorker:
         # Phase A: Scan private user dialogs by display name (with/without @username), @username, or ID
         if q_norm:
             try:
-                async for dialog in self._client.iter_dialogs(limit=800):
+                async for dialog in self._client.iter_dialogs(limit=500):
                     entity = dialog.entity
                     if not isinstance(entity, User) or entity.bot or entity.id == self._self_id:
                         continue
