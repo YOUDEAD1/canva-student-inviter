@@ -21,9 +21,24 @@ _EMOJI_STOP = frozenset(
     new old the and with for of lifetime annual monthly upgrade subscription sub plan standard basic ultimate super
     max lite mini one global region activation via own your email mail login seat seats slot panel admin credits
     credit api hd 4k chat bot token tokens billion ready made redeem official original instant fast domain power
-    ultra add amily
+    ultra add amily verify verified verifying verifying card cards need free link links member members test tests
+    core unlimited starter individual high fresh device devices invite invites pack packs promo customer
+    essential flow build back call camera factory fan scale pattern hobby advance gem stand wait video vip
+    w24h h24 pix upi pixpay acc buisness bussiness rendar queue non warranty share shared people users user apps
+    all working month_1 day_1 months days years business
     """.split()
 )
+
+_UNAMBIGUOUS_PROSE_BRANDS = frozenset(
+    """
+    chatgpt openai claude anthropic gemini grok deepseek kimi canva capcut netflix spotify youtube
+    nordvpn expressvpn surfshark pandavpn hotspotshield proton protonvpn manus replit lovable cursor
+    elevenlabs autodesk figma notion discord crunchyroll shahid hotmail outlook coursera udemy
+    eleven labs google ai
+    """.split()
+)
+
+_EMOJI_STOP_FILTER = _EMOJI_STOP - {"canva", "capcut", "chatgpt", "openai"}
 
 _EMOJI_ALIAS: dict[str, str] = {
     "openai": "chatgpt",
@@ -78,10 +93,21 @@ def extract_brand_tokens(name: str) -> list[str]:
     for tok in re.findall(r"[a-z][a-z0-9+]*", raw):
         t = tok.strip("+")
         t = _EMOJI_ALIAS.get(t, t)
-        if t not in _EMOJI_STOP and not re.fullmatch(r"\d+[a-z]{0,3}", t) and (len(t) >= 3 or t == "x"):
+        if t not in _EMOJI_STOP_FILTER and not re.fullmatch(r"\d+[a-z]{0,3}", t) and (len(t) >= 3 or t == "x"):
             if t not in out:
                 out.append(t)
     return out
+
+
+def _is_verified_emoji_doc(doc: dict[str, Any]) -> bool:
+    if doc.get("visual_ok") is False or doc.get("visual_rejected"):
+        return False
+    return str(doc.get("verified_by") or "") in {
+        "store_template",
+        "telegram_vision",
+        "owner",
+        "store_product",
+    }
 
 
 def utf16_len(text: str) -> int:
@@ -134,30 +160,40 @@ def build_emoji_catalog_from_db(db: Any) -> tuple[dict[str, int], dict[str, int]
 
         for nm, eid_s, weight in srcs:
             eid = int(eid_s)
-            for tok in extract_brand_tokens(nm)[:2]:
+            toks = extract_brand_tokens(nm)
+            if toks:
+                tok = toks[0]
                 brand_votes.setdefault(tok, {})
                 brand_votes[tok][eid] = brand_votes[tok].get(eid, 0) + weight
     except Exception as exc:
         logger.debug("Product emoji scan error: %s", exc)
 
-    # 3. Cached synced emojis from ai_custom_emojis (UI + Brand)
+    # 3. Cached verified emojis ONLY from ai_custom_emojis (UI + Brand)
     try:
         for doc in db["ai_custom_emojis"].find({}):
             eid_s = str(doc.get("custom_emoji_id") or "").strip()
             if not eid_s.isdigit():
                 continue
+            if doc.get("visual_ok") is False or doc.get("visual_rejected"):
+                continue
             eid = int(eid_s)
             kind = str(doc.get("kind") or "")
             alt_c = normalize_unicode_emoji(str(doc.get("alt") or ""))
             weight = int(doc.get("priority") or 4)
+            v_by = str(doc.get("verified_by") or "")
             if kind == "ui" and alt_c:
-                ui_votes.setdefault(alt_c, {})
-                ui_votes[alt_c][eid] = ui_votes[alt_c].get(eid, 0) + weight
-            for bk in doc.get("brand_keys") or []:
-                b_norm = _EMOJI_ALIAS.get(str(bk).lower().strip(), str(bk).lower().strip())
-                if b_norm:
-                    brand_votes.setdefault(b_norm, {})
-                    brand_votes[b_norm][eid] = brand_votes[b_norm].get(eid, 0) + weight
+                if v_by in {"store_template", "telegram_vision", "owner"} or doc.get("visual_ok") is True:
+                    ui_votes.setdefault(alt_c, {})
+                    ui_votes[alt_c][eid] = ui_votes[alt_c].get(eid, 0) + weight
+            elif kind == "brand":
+                if v_by and v_by not in {"telegram_vision", "owner", "store_product"} and doc.get("visual_ok") is not True:
+                    continue
+                for bk in doc.get("brand_keys") or []:
+                    b_raw = str(bk).lower().strip()
+                    b_norm = _EMOJI_ALIAS.get(b_raw, b_raw)
+                    if b_norm and b_norm not in _EMOJI_STOP_FILTER:
+                        brand_votes.setdefault(b_norm, {})
+                        brand_votes[b_norm][eid] = brand_votes[b_norm].get(eid, 0) + weight
     except Exception as exc:
         logger.debug("ai_custom_emojis scan error: %s", exc)
 
@@ -283,8 +319,16 @@ def apply_premium_emoji_entities(
                 st, en = bm.span()
                 if any(o_st <= st < o_en for o_st, o_en in occupied):
                     continue
-                word_low = bm.group(1).lower().strip("_-")
+                word_raw = bm.group(1)
+                word_low = word_raw.lower().strip("_-")
+                if word_low in _EMOJI_STOP_FILTER:
+                    continue
                 norm_brand = _EMOJI_ALIAS.get(word_low, word_low)
+                if norm_brand in _EMOJI_STOP_FILTER:
+                    continue
+                is_unambiguous = (norm_brand in _UNAMBIGUOUS_PROSE_BRANDS) or (word_raw[:1].isupper() and len(word_low) >= 4)
+                if not is_unambiguous:
+                    continue
                 if norm_brand in brand_map and norm_brand not in brand_used and len(brand_used) < max_brand_prefixes:
                     # Do not insert right after an already existing emoji or word-prefix
                     lookback = seg[max(0, st - 4) : st]
@@ -331,6 +375,309 @@ def apply_premium_emoji_entities(
     if not entities:
         return raw, None
     return "".join(out_chunks), entities
+
+
+def collect_emoji_candidates(
+    text: str,
+    ui_map: dict[str, int],
+    brand_map: dict[str, int],
+    *,
+    allow_brand_prefix: bool = True,
+) -> tuple[dict[str, int], dict[str, int], list[dict[str, Any]]]:
+    """Identify exact (doc_id, kind, label, snippet) custom emojis that apply_premium_emoji_entities would emit."""
+    rendered, ents = apply_premium_emoji_entities(
+        text,
+        ui_map,
+        brand_map,
+        allow_brand_prefix=allow_brand_prefix,
+    )
+    if not ents:
+        return {}, {}, []
+
+    used_ui: dict[str, int] = {}
+    used_brands: dict[str, int] = {}
+    specs: list[dict[str, Any]] = []
+    id_to_ui = {int(v): k for k, v in ui_map.items()}
+    id_to_brand = {int(v): k for k, v in brand_map.items()}
+
+    u16_to_py: list[int] = [0]
+    for py_idx, ch in enumerate(rendered):
+        step = 2 if ord(ch) > 0xFFFF else 1
+        for _ in range(step):
+            u16_to_py.append(py_idx + 1)
+
+    for ent in ents:
+        if not isinstance(ent, types.MessageEntityCustomEmoji):
+            continue
+        did = int(ent.document_id)
+        p_st = u16_to_py[min(ent.offset, len(u16_to_py) - 1)]
+        p_en = u16_to_py[min(ent.offset + ent.length, len(u16_to_py) - 1)]
+        token = rendered[p_st:p_en]
+        norm_tok = normalize_unicode_emoji(token)
+        ctx = rendered[max(0, p_st - 45) : min(len(rendered), p_en + 55)].strip()
+        if norm_tok in ui_map and int(ui_map[norm_tok]) == did:
+            used_ui[norm_tok] = did
+            specs.append({"doc_id": did, "kind": "ui", "label": norm_tok, "context": ctx})
+        elif did in id_to_brand:
+            following = rendered[p_en : min(len(rendered), p_en + 32)].lstrip()
+            m_w = _BRAND_WORD_RE.match(following)
+            b_lbl = _EMOJI_ALIAS.get((m_w.group(1).lower() if m_w else ""), (m_w.group(1).lower() if m_w else id_to_brand[did]))
+            if b_lbl not in brand_map:
+                b_lbl = id_to_brand[did]
+            used_brands[b_lbl] = did
+            specs.append({"doc_id": did, "kind": "brand", "label": b_lbl, "context": ctx})
+        elif did in id_to_ui:
+            lbl = id_to_ui[did]
+            used_ui[lbl] = did
+            specs.append({"doc_id": did, "kind": "ui", "label": lbl, "context": ctx})
+
+    return used_ui, used_brands, specs
+
+
+async def _download_custom_emoji_image(client: Any, doc_id: int) -> tuple[Optional[bytes], str, bool]:
+    """Fetch a Telegram custom emoji document and download its raster image/thumbnail."""
+    try:
+        docs = await client(functions.messages.GetCustomEmojiDocumentsRequest(document_id=[int(doc_id)]))
+        doc = docs[0] if isinstance(docs, list) and docs else None
+        if doc is None:
+            return None, "", False
+        mime = str(getattr(doc, "mime_type", "") or "").lower()
+        raw_b: Optional[bytes] = None
+        if mime in ("image/webp", "image/png", "image/jpeg"):
+            dl = await client.download_media(doc, bytes)
+            if isinstance(dl, (bytes, bytearray)):
+                raw_b = bytes(dl)
+        else:
+            thumbs = getattr(doc, "thumbs", None) or []
+            raster_thumb = next(
+                (t for t in thumbs if type(t).__name__ in ("PhotoSize", "PhotoSizeProgressive")),
+                None,
+            )
+            if raster_thumb is not None:
+                dl = await client.download_media(doc, bytes, thumb=raster_thumb)
+                if isinstance(dl, (bytes, bytearray)):
+                    raw_b = bytes(dl)
+            else:
+                return None, "", True
+        img_b, img_m = _pick_image_bytes_and_mime(doc, raw_b or b"")
+        return img_b, img_m, (not img_b)
+    except Exception as exc:
+        logger.debug("GetCustomEmojiDocumentsRequest(%s) err: %s", doc_id, exc)
+        return None, "", False
+
+
+async def _vision_verify_emoji_candidate(
+    ai_client: Any,
+    img_bytes: bytes,
+    img_mime: str,
+    *,
+    kind: str,
+    label: str,
+    context: str,
+) -> tuple[bool, bool, str]:
+    """Inspect the rendered custom emoji artwork + sentence context with Gemini Vision before sending."""
+    if ai_client is None or getattr(ai_client, "_provider", "") != "gemini":
+        return False, False, ""
+    if not getattr(ai_client, "_api_keys", None):
+        return False, False, ""
+    try:
+        prompt = (
+            "You visually inspect a Telegram Premium custom emoji BEFORE a support message is sent to a customer.\n"
+            f"1) Candidate kind: {kind}\n"
+            f"2) Intended symbol/brand: {label!r}\n"
+            f"3) Exact message snippet where it will appear: {context!r}\n\n"
+            "Look carefully at the image and answer STRICTLY with JSON:\n"
+            '{"visual_desc": "<5-10 words describing the artwork>", "matches_visual": true|false, "fits_context": true|false}\n'
+            "- Set matches_visual=false if the artwork is a random unrelated icon, meme, different logo, crypto coin, text badge, or does NOT clearly depict the intended symbol/brand.\n"
+            "- Set fits_context=false if inserting this icon here looks unnatural, off-topic, or random (e.g., an AI/product brand logo placed beside an ordinary verb like 'verify deposit')."
+        )
+        raw_parts = await ai_client._gemini_contents_call(
+            "You are a strict visual QA gate preventing random or mismatched Telegram custom emojis. Output raw JSON only.",
+            [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt},
+                        {"inlineData": {"mimeType": img_mime, "data": base64.b64encode(img_bytes).decode("ascii")}},
+                    ],
+                }
+            ],
+            tools=None,
+            model_override="gemini-3.1-flash-lite",
+            temperature=0.0,
+        )
+        raw_txt = "".join(str(p.get("text") or "") for p in raw_parts if isinstance(p, dict) and p.get("text"))
+        m = re.search(r"\{.*\}", raw_txt, flags=re.DOTALL)
+        if not m:
+            return False, False, ""
+        parsed = json.loads(m.group(0))
+        vis_ok = bool(parsed.get("matches_visual"))
+        ctx_ok = bool(parsed.get("fits_context"))
+        desc = str(parsed.get("visual_desc") or "")[:120]
+        return vis_ok, ctx_ok, desc
+    except Exception as exc:
+        logger.debug("Pre-send emoji visual check skipped/failed (%s): %s", label, exc)
+        return False, False, ""
+
+
+async def _vision_verify_emoji_context_only(
+    ai_client: Any,
+    *,
+    visual_desc: str,
+    kind: str,
+    label: str,
+    context: str,
+) -> bool:
+    """Verify using cached visual description that placing this brand logo fits the target sentence naturally."""
+    if ai_client is None or getattr(ai_client, "_provider", "") != "gemini":
+        return False
+    if not getattr(ai_client, "_api_keys", None):
+        return False
+    try:
+        prompt = (
+            f"Custom emoji visual artwork: {visual_desc!r} (brand={label!r}, kind={kind}).\n"
+            f"Message snippet: {context!r}\n"
+            'Does placing this brand logo right before this word make clear sense? Reply JSON only: {"fits_context": true|false}'
+        )
+        raw_parts = await ai_client._gemini_contents_call(
+            "Output JSON only.",
+            [{"role": "user", "parts": [{"text": prompt}]}],
+            tools=None,
+            model_override="gemini-3.1-flash-lite",
+            temperature=0.0,
+        )
+        raw_txt = "".join(str(p.get("text") or "") for p in raw_parts if isinstance(p, dict) and p.get("text"))
+        m = re.search(r"\{.*\}", raw_txt, flags=re.DOTALL)
+        return bool(m and json.loads(m.group(0)).get("fits_context"))
+    except Exception:
+        return False
+
+
+async def verify_and_apply_premium_emojis(
+    client: Any,
+    ai_client: Any,
+    text: str,
+    ui_map: dict[str, int],
+    brand_map: dict[str, int],
+    *,
+    db: Any = None,
+    visual_cache: Optional[dict[tuple[int, str], dict[str, Any]]] = None,
+    allow_brand_prefix: bool = True,
+) -> tuple[str, Optional[list[types.TypeMessageEntity]]]:
+    """Inspect proposed custom emojis visually via Gemini Vision before attaching them to an outgoing message."""
+    used_ui, used_brands, specs = collect_emoji_candidates(
+        text,
+        ui_map,
+        brand_map,
+        allow_brand_prefix=allow_brand_prefix,
+    )
+    if not specs or client is None:
+        return str(text or ""), None
+
+    cache = visual_cache if visual_cache is not None else {}
+    approved_ui: dict[str, int] = {}
+    approved_brands: dict[str, int] = {}
+
+    for spec in specs:
+        did = int(spec["doc_id"])
+        kind = str(spec["kind"])
+        lbl = str(spec["label"])
+        ctx = str(spec["context"])
+        ck = (did, f"{kind}:{lbl}")
+        entry = cache.get(ck)
+
+        if entry is None and db is not None:
+            doc_id_key = f"ui:{lbl}" if kind == "ui" else f"brand:{lbl}"
+            try:
+                db_doc = await asyncio.to_thread(
+                    lambda k=doc_id_key: db["ai_custom_emojis"].find_one({"_id": k})
+                )
+                if isinstance(db_doc, dict) and str(db_doc.get("custom_emoji_id") or "") == str(did):
+                    if db_doc.get("visual_ok") is False or db_doc.get("visual_rejected"):
+                        entry = {"visual_ok": False, "desc": str(db_doc.get("visual_note") or "")}
+                        cache[ck] = entry
+                    elif db_doc.get("visual_ok") is True and db_doc.get("visual_verified_label") == lbl:
+                        entry = {
+                            "visual_ok": True,
+                            "desc": str(db_doc.get("visual_note") or lbl),
+                            "verified_by": str(db_doc.get("verified_by") or ""),
+                        }
+                        cache[ck] = entry
+                    elif str(db_doc.get("verified_by") or "") == "store_template":
+                        entry = {"store_template_pending": True, "verified_by": "store_template"}
+            except Exception:
+                pass
+
+        visual_ok = False
+        ctx_ok = False
+
+        if entry is not None and entry.get("visual_ok") is False:
+            continue
+        elif entry is not None and entry.get("visual_ok") is True:
+            visual_ok = True
+            if kind == "ui":
+                ctx_ok = True
+            else:
+                ctx_ok = await _vision_verify_emoji_context_only(
+                    ai_client,
+                    visual_desc=str(entry.get("desc") or lbl),
+                    kind=kind,
+                    label=lbl,
+                    context=ctx,
+                )
+        else:
+            img_b, img_m, is_vec_no_thumb = await _download_custom_emoji_image(client, did)
+            if img_b and img_m:
+                vis_res, c_res, desc = await _vision_verify_emoji_candidate(
+                    ai_client,
+                    img_b,
+                    img_m,
+                    kind=kind,
+                    label=lbl,
+                    context=ctx,
+                )
+                visual_ok = vis_res
+                ctx_ok = c_res
+                cache[ck] = {"visual_ok": vis_res, "desc": desc}
+                if db is not None:
+                    doc_id_key = f"ui:{lbl}" if kind == "ui" else f"brand:{lbl}"
+                    try:
+                        if vis_res:
+                            await asyncio.to_thread(
+                                lambda k=doc_id_key, d=str(did), lb=lbl, ds=desc: db["ai_custom_emojis"].update_one(
+                                    {"_id": k, "custom_emoji_id": d},
+                                    {"$set": {"visual_ok": True, "visual_rejected": False, "visual_verified_label": lb, "visual_note": ds}},
+                                )
+                            )
+                        else:
+                            await asyncio.to_thread(
+                                lambda k=doc_id_key, d=str(did): db["ai_custom_emojis"].delete_one(
+                                    {"_id": k, "custom_emoji_id": d}
+                                )
+                            )
+                    except Exception:
+                        pass
+            elif is_vec_no_thumb and kind == "ui" and (entry or {}).get("verified_by") == "store_template":
+                visual_ok = True
+                ctx_ok = True
+                cache[ck] = {"visual_ok": True, "desc": f"store_template:{lbl}"}
+            else:
+                cache[ck] = {"visual_ok": False, "desc": "unverifiable_media"}
+
+        if visual_ok and ctx_ok:
+            if kind == "ui" and lbl in used_ui:
+                approved_ui[lbl] = used_ui[lbl]
+            elif kind == "brand" and lbl in used_brands:
+                approved_brands[lbl] = used_brands[lbl]
+
+    if not approved_ui and not approved_brands:
+        return str(text or ""), None
+    return apply_premium_emoji_entities(
+        text,
+        approved_ui,
+        approved_brands,
+        allow_brand_prefix=bool(allow_brand_prefix and approved_brands),
+    )
 
 
 def _pick_image_bytes_and_mime(doc: Any, dl_bytes: bytes) -> tuple[Optional[bytes], str]:
@@ -465,18 +812,32 @@ class PremiumEmojiSyncManager:
         if not force and self._last_sync_at and (now - self._last_sync_at) < timedelta(hours=4):
             return {"ok": True, "skipped": "cooldown"}
 
-        # 1. Seed existing verified UI & product brand emojis from shop_db so runtime is always warm
+        # 1. Seed curated UI (custom_texts/custom_buttons) & verified product brand emojis cleanly
         ui_map, brand_map = await asyncio.to_thread(build_emoji_catalog_from_db, db)
         now_iso = now.isoformat()
+        store_ui_chars: set[str] = set()
+        for col_name in ("custom_texts", "custom_buttons"):
+            for doc in await asyncio.to_thread(lambda cn=col_name: list(db[cn].find({}))):
+                txt = str(doc.get("text") or doc.get("value") or "")
+                for _, ch_raw in re.findall(r'<tg-emoji\s+emoji-id="(\d+)"[^>]*>(.*?)</tg-emoji>', txt):
+                    ch_c = normalize_unicode_emoji(re.sub(r"<[^>]+>", "", ch_raw))
+                    if ch_c:
+                        store_ui_chars.add(ch_c)
+
         for ch, doc_id in ui_map.items():
+            upd_fields: dict[str, Any] = {"custom_emoji_id": str(doc_id), "kind": "ui", "alt": ch, "priority": 5, "updated_at": now_iso}
+            if ch in store_ui_chars:
+                upd_fields["verified_by"] = "store_template"
             await asyncio.to_thread(
-                lambda c=ch, d=doc_id: db["ai_custom_emojis"].update_one(
+                lambda c=ch, uf=upd_fields: db["ai_custom_emojis"].update_one(
                     {"_id": f"ui:{c}"},
-                    {"$set": {"custom_emoji_id": str(d), "kind": "ui", "alt": c, "priority": 5, "updated_at": now_iso}},
+                    {"$set": uf},
                     upsert=True,
                 )
             )
         for bk, doc_id in brand_map.items():
+            if bk in _EMOJI_STOP_FILTER:
+                continue
             await asyncio.to_thread(
                 lambda b=bk, d=doc_id: db["ai_custom_emojis"].update_one(
                     {"_id": f"brand:{b}"},
@@ -485,7 +846,7 @@ class PremiumEmojiSyncManager:
                 )
             )
 
-        # 2. Scan installed custom emoji packs on @LARA_V2 account
+        # 2. Fetch installed custom emoji packs strictly for visual Vision matching (NEVER blind scrape!)
         installed_items: list[dict[str, Any]] = []
         try:
             emoji_res = await client(functions.messages.GetEmojiStickersRequest(hash=0))
@@ -507,33 +868,6 @@ class PremiumEmojiSyncManager:
                     continue
         except Exception as exc:
             logger.debug("GetEmojiStickersRequest skipped: %s", exc)
-
-        # Index any installed emojis that carry explicit UI alt or clear keyword/brand metadata
-        for it in installed_items:
-            alt_c = normalize_unicode_emoji(it.get("alt") or "")
-            doc_id_s = str(it["document_id"])
-            kws = [str(k).lower().strip() for k in (it.get("keywords") or []) if str(k).strip()]
-            # Seed UI emojis from installed packs if missing
-            if alt_c and alt_c not in ui_map and len(alt_c) <= 4:
-                await asyncio.to_thread(
-                    lambda c=alt_c, d=doc_id_s, pt=it.get("pack_title", ""): db["ai_custom_emojis"].update_one(
-                        {"_id": f"ui:{c}"},
-                        {"$setOnInsert": {"custom_emoji_id": d, "kind": "ui", "alt": c, "pack_title": pt, "priority": 2, "updated_at": now_iso}},
-                        upsert=True,
-                    )
-                )
-            # Match obvious single-brand keywords right away
-            for kw in kws:
-                for tok in extract_brand_tokens(kw):
-                    if tok not in brand_map:
-                        brand_map[tok] = int(doc_id_s)
-                        await asyncio.to_thread(
-                            lambda b=tok, d=doc_id_s, a=alt_c, pt=it.get("pack_title", ""): db["ai_custom_emojis"].update_one(
-                                {"_id": f"brand:{b}"},
-                                {"$set": {"custom_emoji_id": d, "kind": "brand", "brand_keys": [b], "alt": a or "✨", "pack_title": pt, "verified_by": "telegram_keyword", "priority": 4, "updated_at": now_iso}},
-                                upsert=True,
-                            )
-                        )
 
         # 3. Find products in db.products and db.ext_products lacking an exact brand emoji (empty or category fallback)
         missing_local = await asyncio.to_thread(
@@ -569,7 +903,7 @@ class PremiumEmojiSyncManager:
             )
         )
 
-        # First pass: apply any already-known brand_map match immediately (upgrading empty or fallback)
+        # First pass: apply any already-known PRIMARY brand match immediately
         updated_local = 0
         updated_ext = 0
         still_missing_brands: dict[str, str] = {}  # brand_tok -> representative product name
@@ -579,7 +913,10 @@ class PremiumEmojiSyncManager:
         for p in missing_local:
             nm = str(p.get("name_en") or p.get("name_ar") or p.get("name") or "")
             toks = extract_brand_tokens(nm)
-            matched_id = next((brand_map[t] for t in toks if t in brand_map), None)
+            if not toks:
+                continue
+            bt = toks[0]
+            matched_id = brand_map.get(bt)
             if matched_id:
                 await asyncio.to_thread(
                     lambda pid=p["_id"], eid=str(matched_id): db["products"].update_one(
@@ -589,15 +926,16 @@ class PremiumEmojiSyncManager:
                 )
                 matched_local_ids.add(p["_id"])
                 updated_local += 1
-            elif toks:
-                bt = toks[0]
-                if force or now >= self._brand_cooldown_until.get(bt, datetime.min.replace(tzinfo=timezone.utc)):
-                    still_missing_brands.setdefault(bt, nm)
+            elif force or now >= self._brand_cooldown_until.get(bt, datetime.min.replace(tzinfo=timezone.utc)):
+                still_missing_brands.setdefault(bt, nm)
 
         for ep in missing_ext:
             nm = str(ep.get("name") or "")
             toks = extract_brand_tokens(nm)
-            matched_id = next((brand_map[t] for t in toks if t in brand_map), None)
+            if not toks:
+                continue
+            bt = toks[0]
+            matched_id = brand_map.get(bt)
             if matched_id:
                 await asyncio.to_thread(
                     lambda epid=ep["_id"], eid=str(matched_id): db["ext_products"].update_one(
@@ -607,10 +945,8 @@ class PremiumEmojiSyncManager:
                 )
                 matched_ext_ids.add(ep["_id"])
                 updated_ext += 1
-            elif toks:
-                bt = toks[0]
-                if force or now >= self._brand_cooldown_until.get(bt, datetime.min.replace(tzinfo=timezone.utc)):
-                    still_missing_brands.setdefault(bt, nm)
+            elif force or now >= self._brand_cooldown_until.get(bt, datetime.min.replace(tzinfo=timezone.utc)):
+                still_missing_brands.setdefault(bt, nm)
 
         newly_discovered: list[dict[str, Any]] = []
         # 4. For genuinely missing brands, inspect @LARA_V2 installed logo sets + search Telegram custom emoji packs + verify logo visually
@@ -774,17 +1110,16 @@ class PremiumEmojiSyncManager:
             kw_toks = {t for k in it_kws for t in extract_brand_tokens(k)}
             return bool(kw_toks) and (b_low not in kw_toks)
 
-        # 1. Exact keyword or focused pack-title match from @LARA_V2 installed packs first
+        # 1. Inspect candidates from @LARA_V2 installed packs + Telegram search, ALWAYS passing through Vision before trusting!
         for it in installed_items:
             pt = str(it.get("pack_title") or "").lower()
             kws = [str(k).lower() for k in (it.get("keywords") or [])]
-            if any(b_low in extract_brand_tokens(k) for k in kws):
-                return {**it, "verified_by": "installed_keyword"}
             if _tagged_other_brand(kws):
                 continue
-            if b_low in pt and it["document_id"] not in seen_ids:
-                seen_ids.add(it["document_id"])
-                cand_direct.append(it)
+            if any(b_low in extract_brand_tokens(k) for k in kws) or b_low in pt:
+                if it["document_id"] not in seen_ids:
+                    seen_ids.add(it["document_id"])
+                    cand_direct.append(it)
             elif any(w in pt for w in ("logo", "brand", "ai", "app", "vpn", "tech", "sub", "store")):
                 if it["document_id"] not in seen_ids:
                     seen_ids.add(it["document_id"])
@@ -816,13 +1151,14 @@ class PremiumEmojiSyncManager:
                         entries = self._extract_set_entries(full_set)
                         for it in entries:
                             kws = [str(k).lower() for k in (it.get("keywords") or [])]
-                            if any(b_low in extract_brand_tokens(k) for k in kws):
-                                return {**it, "verified_by": "telegram_search_keyword"}
                             if _tagged_other_brand(kws):
                                 continue
                             if it["document_id"] not in seen_ids:
                                 seen_ids.add(it["document_id"])
-                                cand_search.append(it)
+                                if any(b_low in extract_brand_tokens(k) for k in kws):
+                                    cand_direct.append(it)
+                                else:
+                                    cand_search.append(it)
                     except Exception:
                         continue
             except Exception as exc:

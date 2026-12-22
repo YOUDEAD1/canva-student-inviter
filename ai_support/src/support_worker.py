@@ -29,7 +29,7 @@ from .ai_client import (
     redact_sensitive_text,
 )
 from .config import AppConfig
-from .premium_emojis import apply_premium_emoji_entities
+from .premium_emojis import verify_and_apply_premium_emojis
 from .storage import CustomerState, SupportStorage
 
 logger = logging.getLogger(__name__)
@@ -160,6 +160,7 @@ class SupportWorker:
         self._telethon_log_handler: Optional[_TelethonSessionErrorHandler] = None
         self._ui_emoji_map: dict[str, int] = {}
         self._brand_emoji_map: dict[str, int] = {}
+        self._emoji_visual_cache: dict[tuple[int, str], dict[str, Any]] = {}
         self._ai.set_telegram_search_callback(self.search_telegram_messages)
         self._ai.set_learn_knowledge_callback(self._save_verified_learning)
         self._ai.set_send_peer_callback(self._send_peer_from_tool)
@@ -252,10 +253,14 @@ class SupportWorker:
         rendered_text = text
         entities = None
         if self._ui_emoji_map or self._brand_emoji_map:
-            rendered_text, entities = apply_premium_emoji_entities(
+            rendered_text, entities = await verify_and_apply_premium_emojis(
+                self._client,
+                self._ai,
                 text,
                 self._ui_emoji_map,
                 self._brand_emoji_map,
+                db=getattr(self._storage, "_mongo_db", None),
+                visual_cache=self._emoji_visual_cache,
                 allow_brand_prefix=allow_brand_prefix,
             )
         if entities:
