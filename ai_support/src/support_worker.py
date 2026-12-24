@@ -29,7 +29,7 @@ from .ai_client import (
     redact_sensitive_text,
 )
 from .config import AppConfig
-from .premium_emojis import verify_and_apply_premium_emojis
+from .premium_emojis import parse_telegram_markdown, verify_and_apply_premium_emojis
 from .storage import CustomerState, SupportStorage
 
 logger = logging.getLogger(__name__)
@@ -251,18 +251,20 @@ class SupportWorker:
         *,
         allow_brand_prefix: bool = True,
     ) -> Any:
-        rendered_text = text
-        entities = None
+        clean_text, md_entities = parse_telegram_markdown(text)
+        rendered_text = clean_text
+        entities: Optional[list[Any]] = md_entities or None
         if self._ui_emoji_map or self._brand_emoji_map:
             rendered_text, entities = await verify_and_apply_premium_emojis(
                 self._client,
                 self._ai,
-                text,
+                clean_text,
                 self._ui_emoji_map,
                 self._brand_emoji_map,
                 db=getattr(self._storage, "_mongo_db", None),
                 visual_cache=self._emoji_visual_cache,
                 allow_brand_prefix=allow_brand_prefix,
+                base_entities=md_entities,
             )
         if entities:
             try:
@@ -270,8 +272,15 @@ class SupportWorker:
             except FloodWaitError:
                 raise
             except Exception as exc:
-                logger.debug("Premium custom emoji send fallback to plain text (%s): %s", target, exc)
-        return await self._client.send_message(target, text)
+                logger.debug("Premium/entity send fallback (%s): %s", target, exc)
+                if md_entities:
+                    try:
+                        return await self._client.send_message(target, clean_text, formatting_entities=md_entities)
+                    except FloodWaitError:
+                        raise
+                    except Exception:
+                        pass
+        return await self._client.send_message(target, clean_text)
 
     async def _dispatch_bot_credit_notice(self, **kwargs) -> None:
         if self._bot_credit_notify_cb is not None:

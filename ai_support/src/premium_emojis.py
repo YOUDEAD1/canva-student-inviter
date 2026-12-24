@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
+import html as _html_mod
 import json
 import logging
 import re
@@ -112,6 +114,163 @@ def _is_verified_emoji_doc(doc: dict[str, Any]) -> bool:
 
 def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
+
+
+_FENCE_CODE_RE = re.compile(r"```(?:([A-Za-z0-9_+-]+)\r?\n)?([\s\S]*?)```")
+_HTML_INLINE_TAG_ALT = (
+    r"<(?P<htag>pre|code|b|strong|i|em|u|s)>\s*(?P<hbody>[\s\S]*?)\s*</(?P=htag)>"
+    r"|<a\s+href=[\"'](?P<aurl>https?://[^\"'\s>]+)[\"'][^>]*>(?P<abody>[^<]+)</a>"
+)
+_INLINE_MD_RE = re.compile(
+    r"`(?P<code_txt>[^`\r\n]+)`"
+    r"|(?P<html_wrap>" + _HTML_INLINE_TAG_ALT + r")"
+    r"|\[(?P<lnk_lbl>[^\[\]\r\n]+?)\]\((?P<lnk_url>https?://[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)\)"
+    r"|^[ \t]{0,3}#{1,6}[ \t]+(?P<hdr_txt>[^\r\n]+)$"
+    r"|\*\*(?P<bold_txt>[^*\r\n]+?)\*\*"
+    r"|~~(?P<strike_txt>[^~\r\n]+?)~~"
+    r"|\|\|(?P<spoil_txt>[^|\r\n]+?)\|\|"
+    r"|(?<![\w*\\])\*(?P<ital_txt>[^*\r\n\s](?:[^*\r\n]*?[^*\r\n\s])?)\*(?![\w*])",
+    flags=re.MULTILINE,
+)
+
+
+def parse_telegram_markdown(text: str) -> tuple[str, list[types.TypeMessageEntity]]:
+    """Convert LLM Markdown/safe-HTML formatting into plain Telegram text + exact UTF-16 MessageEntities.
+
+    Leaves email/password tokens, snake_case identifiers, and math expressions intact while cleanly
+    stripping **bold**, `code`, ```pre```, [label](url), ### headings, ~~strike~~, ||spoiler||, and * bullets.
+    """
+    raw = str(text or "")
+    if not raw:
+        return "", []
+
+    out_parts: list[str] = []
+    out_entities: list[types.TypeMessageEntity] = []
+    u16_cur = 0
+
+    def _emit_plain(s: str) -> None:
+        nonlocal u16_cur
+        if not s:
+            return
+        out_parts.append(s)
+        u16_cur += utf16_len(s)
+
+    def _parse_inline(seg: str) -> None:
+        nonlocal u16_cur
+        pos = 0
+        for m in _INLINE_MD_RE.finditer(seg):
+            if m.start() < pos:
+                continue
+            if m.start() > pos:
+                _emit_plain(seg[pos : m.start()])
+
+            g = m.groupdict()
+            if g.get("code_txt") is not None:
+                body = g["code_txt"]
+                ent_st = u16_cur
+                _emit_plain(body)
+                if u16_cur > ent_st:
+                    out_entities.append(types.MessageEntityCode(offset=ent_st, length=u16_cur - ent_st))
+            elif g.get("html_wrap") is not None:
+                if g.get("aurl") is not None:
+                    url = g["aurl"]
+                    lbl = _html_mod.unescape(g.get("abody") or "")
+                    if lbl.strip().rstrip("/") == url.strip().rstrip("/"):
+                        _emit_plain(url)
+                    else:
+                        ent_st = u16_cur
+                        _emit_plain(lbl)
+                        if u16_cur > ent_st:
+                            out_entities.append(types.MessageEntityTextUrl(offset=ent_st, length=u16_cur - ent_st, url=url))
+                else:
+                    tag = (g.get("htag") or "").lower()
+                    inner = g.get("hbody") or ""
+                    ent_st = u16_cur
+                    if tag in ("code", "pre"):
+                        _emit_plain(_html_mod.unescape(inner))
+                        if u16_cur > ent_st:
+                            cls = types.MessageEntityPre if tag == "pre" else types.MessageEntityCode
+                            kw = {"language": ""} if tag == "pre" else {}
+                            out_entities.append(cls(offset=ent_st, length=u16_cur - ent_st, **kw))
+                    else:
+                        _parse_inline(inner)
+                        if u16_cur > ent_st:
+                            cls_map = {
+                                "b": types.MessageEntityBold,
+                                "strong": types.MessageEntityBold,
+                                "i": types.MessageEntityItalic,
+                                "em": types.MessageEntityItalic,
+                                "u": types.MessageEntityUnderline,
+                                "s": types.MessageEntityStrike,
+                            }
+                            out_entities.append(cls_map[tag](offset=ent_st, length=u16_cur - ent_st))
+            elif g.get("lnk_url") is not None:
+                url = g["lnk_url"]
+                lbl = g.get("lnk_lbl") or ""
+                if lbl.strip().rstrip("/") == url.strip().rstrip("/"):
+                    _emit_plain(url)
+                else:
+                    ent_st = u16_cur
+                    _parse_inline(lbl)
+                    if u16_cur > ent_st:
+                        out_entities.append(types.MessageEntityTextUrl(offset=ent_st, length=u16_cur - ent_st, url=url))
+            elif g.get("hdr_txt") is not None:
+                ent_st = u16_cur
+                _parse_inline(g["hdr_txt"])
+                if u16_cur > ent_st:
+                    out_entities.append(types.MessageEntityBold(offset=ent_st, length=u16_cur - ent_st))
+            elif g.get("bold_txt") is not None:
+                body = g["bold_txt"]
+                # Avoid overlapping Bold on pure inline code (`...`) — keep crisp monospace
+                m_pure_code = re.fullmatch(r"`([^`\r\n]+)`", body.strip())
+                ent_st = u16_cur
+                if m_pure_code:
+                    _emit_plain(m_pure_code.group(1))
+                    if u16_cur > ent_st:
+                        out_entities.append(types.MessageEntityCode(offset=ent_st, length=u16_cur - ent_st))
+                else:
+                    _parse_inline(body)
+                    if u16_cur > ent_st:
+                        out_entities.append(types.MessageEntityBold(offset=ent_st, length=u16_cur - ent_st))
+            elif g.get("strike_txt") is not None:
+                ent_st = u16_cur
+                _parse_inline(g["strike_txt"])
+                if u16_cur > ent_st:
+                    out_entities.append(types.MessageEntityStrike(offset=ent_st, length=u16_cur - ent_st))
+            elif g.get("spoil_txt") is not None:
+                ent_st = u16_cur
+                _parse_inline(g["spoil_txt"])
+                if u16_cur > ent_st:
+                    out_entities.append(types.MessageEntitySpoiler(offset=ent_st, length=u16_cur - ent_st))
+            elif g.get("ital_txt") is not None:
+                ent_st = u16_cur
+                _parse_inline(g["ital_txt"])
+                if u16_cur > ent_st:
+                    out_entities.append(types.MessageEntityItalic(offset=ent_st, length=u16_cur - ent_st))
+            pos = m.end()
+
+        if pos < len(seg):
+            _emit_plain(seg[pos:])
+
+    fence_pos = 0
+    for fm in _FENCE_CODE_RE.finditer(raw):
+        if fm.start() > fence_pos:
+            prose = re.sub(r"(?m)^([ \t]*)\*[ \t]+", r"\1• ", raw[fence_pos : fm.start()])
+            _parse_inline(prose)
+        lang = str(fm.group(1) or "").strip()
+        code_body = str(fm.group(2) or "").strip("\r\n")
+        if code_body:
+            ent_st = u16_cur
+            _emit_plain(code_body)
+            out_entities.append(types.MessageEntityPre(offset=ent_st, length=u16_cur - ent_st, language=lang))
+        fence_pos = fm.end()
+
+    if fence_pos < len(raw):
+        prose = re.sub(r"(?m)^([ \t]*)\*[ \t]+", r"\1• ", raw[fence_pos:])
+        _parse_inline(prose)
+
+    out_entities.sort(key=lambda e: (int(e.offset), int(e.length)))
+    return "".join(out_parts), out_entities
 
 
 def build_emoji_catalog_from_db(db: Any) -> tuple[dict[str, int], dict[str, int]]:
@@ -240,6 +399,62 @@ _UNICODE_CLUSTER_RE = re.compile(
 _BRAND_WORD_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+_-]{2,24})\b")
 
 
+def _split_protected_segments(
+    raw: str,
+    base_entities: Optional[Sequence[types.TypeMessageEntity]] = None,
+) -> list[tuple[str, bool]]:
+    """Split text into alternating (segment, is_protected) chunks covering regex spans and code/link entities."""
+    spans: list[tuple[int, int]] = [m.span() for m in _PROTECTED_SPAN_RE.finditer(raw)]
+
+    if base_entities:
+        u16_to_py: list[int] = [0]
+        for py_idx, ch in enumerate(raw):
+            step = 2 if ord(ch) > 0xFFFF else 1
+            for _ in range(step):
+                u16_to_py.append(py_idx + 1)
+        max_u16 = len(u16_to_py) - 1
+        for ent in base_entities:
+            if isinstance(
+                ent,
+                (
+                    types.MessageEntityCode,
+                    types.MessageEntityPre,
+                    types.MessageEntityTextUrl,
+                    types.MessageEntityUrl,
+                    types.MessageEntityEmail,
+                    types.MessageEntityCustomEmoji,
+                ),
+            ):
+                st_u = max(0, min(int(ent.offset), max_u16))
+                en_u = max(st_u, min(int(ent.offset) + int(ent.length), max_u16))
+                if en_u > st_u:
+                    spans.append((u16_to_py[st_u], u16_to_py[en_u]))
+
+    if not spans:
+        return [(raw, False)]
+
+    spans.sort(key=lambda s: (s[0], s[1]))
+    merged: list[tuple[int, int]] = []
+    for st, en in spans:
+        if en <= st:
+            continue
+        if merged and st <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], en))
+        else:
+            merged.append((st, en))
+
+    segs: list[tuple[str, bool]] = []
+    cur = 0
+    for st, en in merged:
+        if st > cur:
+            segs.append((raw[cur:st], False))
+        segs.append((raw[st:en], True))
+        cur = en
+    if cur < len(raw):
+        segs.append((raw[cur:], False))
+    return segs
+
+
 def apply_premium_emoji_entities(
     text: str,
     ui_map: dict[str, int],
@@ -248,11 +463,13 @@ def apply_premium_emoji_entities(
     allow_brand_prefix: bool = True,
     max_entities: int = 8,
     max_brand_prefixes: int = 2,
+    base_entities: Optional[Sequence[types.TypeMessageEntity]] = None,
 ) -> tuple[str, Optional[list[types.TypeMessageEntity]]]:
-    """Attach verified Telegram Premium MessageEntityCustomEmoji entities without corrupting URLs/codes/emails."""
+    """Attach verified Telegram Premium MessageEntityCustomEmoji entities while preserving Markdown/base entities."""
     raw = str(text or "")
+    base_list = [copy.copy(e) for e in (base_entities or []) if getattr(e, "length", 0) > 0]
     if not raw or (not ui_map and not brand_map):
-        return raw, None
+        return raw, (base_list or None)
 
     valid_ids: set[int] = set(ui_map.values()) | set(brand_map.values())
 
@@ -282,23 +499,25 @@ def apply_premium_emoji_entities(
         else:
             raw = cleaned_tags
 
-    # Protect URLs, backticks, emails/credentials, and @handles using split segments
-    parts = _PROTECTED_SPAN_RE.split(raw)
+    segs = _split_protected_segments(raw, base_entities=base_list)
     out_chunks: list[str] = []
     entities: list[types.TypeMessageEntity] = []
     running_u16 = 0
+    running_orig_u16 = 0
+    insertions: list[tuple[int, int]] = []
     brand_used: set[str] = set()
     brand_inserted = 0
 
     sparkle_char = "✨"
 
-    for idx, seg in enumerate(parts):
+    for seg, is_protected in segs:
         if not seg:
             continue
-        is_protected = (idx % 2 == 1)
         if is_protected:
+            seg_u16 = utf16_len(seg)
             out_chunks.append(seg)
-            running_u16 += utf16_len(seg)
+            running_u16 += seg_u16
+            running_orig_u16 += seg_u16
             continue
 
         # Process unprotected prose: attach UI emojis and up to max_brand_prefixes brand logo prefixes
@@ -346,14 +565,17 @@ def apply_premium_emoji_entities(
                 continue
             if st > pos:
                 gap = seg[pos:st]
+                gap_u16 = utf16_len(gap)
                 out_chunks.append(gap)
-                running_u16 += utf16_len(gap)
+                running_u16 += gap_u16
+                running_orig_u16 += gap_u16
             if kind == "ui":
                 matched_txt = seg[st:en]
                 u_len = utf16_len(matched_txt)
                 out_chunks.append(matched_txt)
                 entities.append(types.MessageEntityCustomEmoji(offset=running_u16, length=u_len, document_id=int(doc_id)))
                 running_u16 += u_len
+                running_orig_u16 += u_len
                 pos = en
             else:
                 if brand_inserted >= max_brand_prefixes:
@@ -361,20 +583,38 @@ def apply_premium_emoji_entities(
                     continue
                 prefix_tok = f"{sparkle_char} "
                 char_len = utf16_len(sparkle_char)
+                tok_len = utf16_len(prefix_tok)
                 out_chunks.append(prefix_tok)
                 entities.append(types.MessageEntityCustomEmoji(offset=running_u16, length=char_len, document_id=int(doc_id)))
-                running_u16 += utf16_len(prefix_tok)
+                insertions.append((running_orig_u16, tok_len))
+                running_u16 += tok_len
                 brand_inserted += 1
                 pos = st
 
         if pos < len(seg):
             tail = seg[pos:]
+            tail_u16 = utf16_len(tail)
             out_chunks.append(tail)
-            running_u16 += utf16_len(tail)
+            running_u16 += tail_u16
+            running_orig_u16 += tail_u16
 
-    if not entities:
+    def _map_u16(pos_u16: int) -> int:
+        return pos_u16 + sum(ins_len for ins_pos, ins_len in insertions if ins_pos <= pos_u16)
+
+    shifted_base: list[types.TypeMessageEntity] = []
+    for be in base_list:
+        new_off = _map_u16(int(be.offset))
+        new_end = _map_u16(int(be.offset) + int(be.length))
+        new_len = new_end - new_off
+        if new_len > 0:
+            be.offset = new_off
+            be.length = new_len
+            shifted_base.append(be)
+
+    if not entities and not shifted_base:
         return raw, None
-    return "".join(out_chunks), entities
+    merged = sorted(shifted_base + entities, key=lambda e: (int(e.offset), int(e.length)))
+    return ("".join(out_chunks) if out_chunks else raw), merged
 
 
 def collect_emoji_candidates(
@@ -383,6 +623,7 @@ def collect_emoji_candidates(
     brand_map: dict[str, int],
     *,
     allow_brand_prefix: bool = True,
+    base_entities: Optional[Sequence[types.TypeMessageEntity]] = None,
 ) -> tuple[dict[str, int], dict[str, int], list[dict[str, Any]]]:
     """Identify exact (doc_id, kind, label, snippet) custom emojis that apply_premium_emoji_entities would emit."""
     rendered, ents = apply_premium_emoji_entities(
@@ -390,6 +631,7 @@ def collect_emoji_candidates(
         ui_map,
         brand_map,
         allow_brand_prefix=allow_brand_prefix,
+        base_entities=base_entities,
     )
     if not ents:
         return {}, {}, []
@@ -563,16 +805,19 @@ async def verify_and_apply_premium_emojis(
     db: Any = None,
     visual_cache: Optional[dict[tuple[int, str], dict[str, Any]]] = None,
     allow_brand_prefix: bool = True,
+    base_entities: Optional[Sequence[types.TypeMessageEntity]] = None,
 ) -> tuple[str, Optional[list[types.TypeMessageEntity]]]:
     """Inspect proposed custom emojis visually via Gemini Vision before attaching them to an outgoing message."""
+    base_list = [copy.copy(e) for e in (base_entities or []) if getattr(e, "length", 0) > 0]
     used_ui, used_brands, specs = collect_emoji_candidates(
         text,
         ui_map,
         brand_map,
         allow_brand_prefix=allow_brand_prefix,
+        base_entities=base_list,
     )
     if not specs or client is None:
-        return str(text or ""), None
+        return str(text or ""), (base_list or None)
 
     cache = visual_cache if visual_cache is not None else {}
     approved_ui: dict[str, int] = {}
@@ -671,12 +916,13 @@ async def verify_and_apply_premium_emojis(
                 approved_brands[lbl] = used_brands[lbl]
 
     if not approved_ui and not approved_brands:
-        return str(text or ""), None
+        return str(text or ""), (base_list or None)
     return apply_premium_emoji_entities(
         text,
         approved_ui,
         approved_brands,
         allow_brand_prefix=bool(allow_brand_prefix and approved_brands),
+        base_entities=base_list,
     )
 
 
