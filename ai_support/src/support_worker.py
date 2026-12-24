@@ -959,6 +959,7 @@ class SupportWorker:
         proof_from_user_id: int = 0,
         proof_msg_ids: Sequence[int] = (),
         meta_out: Optional[dict[str, Any]] = None,
+        allow_brand_prefix: Optional[bool] = None,
     ) -> int:
         if not self.is_connected or self._client is None:
             raise RuntimeError("Support account is not connected")
@@ -1024,7 +1025,8 @@ class SupportWorker:
                             pass
                     sent_items = [await self._send_text_message(target, text, allow_brand_prefix=False)]
             else:
-                sent_items = [await self._send_text_message(target, text, allow_brand_prefix=not bool(proof_from_user_id))]
+                use_brand = allow_brand_prefix if allow_brand_prefix is not None else (not bool(proof_from_user_id))
+                sent_items = [await self._send_text_message(target, text, allow_brand_prefix=use_brand)]
 
             first_sent = sent_items[0] if sent_items else None
             real_uid = int(getattr(first_sent, "chat_id", None) or resolved_uid or user_id or 0)

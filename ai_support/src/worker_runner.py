@@ -783,8 +783,10 @@ class MongoWorkerRunner:
                             target_id,
                             msg_text,
                             username=target_uname,
+                            mark_as_ai=bool(item.get("mark_as_ai")),
                             proof_from_user_id=proof_uid,
                             proof_msg_ids=p_mids,
+                            allow_brand_prefix=item.get("allow_brand_prefix"),
                         )
                 except Exception as exc:
                     logger.warning("Failed pending_send %s: %s", item, exc)
